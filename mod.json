@@ -1,0 +1,11 @@
+{
+    "geode": "6.1.0",
+    "gd": {
+        "win": "2.2091"
+    },
+    "id": "livecollab.editor",
+    "name": "Live Collab",
+    "version": "v1.1.1",
+    "developer": "LiveCollab",
+    "description": "Edite a mesma fase com ate 5 amigos em tempo real."
+}
