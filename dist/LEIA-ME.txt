@@ -12,6 +12,14 @@ INSTALAR
   3. Se ao abrir o GD o Geode pedir para atualizar o "Microsoft Visual C++
      Redistributable", clique em Sim: sem isso o jogo nao carrega o Geode.
 
+NAO PRECISA DO COMPILADOR
+  - Voce NAO precisa instalar Visual Studio nem compilador C++: o mod ja vem
+    pronto no zip. O compilador so serve para quem quer mexer no codigo.
+  - O "Visual C++ Redistributable" do passo 3 e outra coisa: um pacote pequeno
+    da Microsoft (~25 MB, um clique) que o PROPRIO Geode exige. Quem ja usa
+    qualquer mod do Geode ja tem e nem ve esse aviso. O Live Collab nao pede
+    nada a mais do que o Geode ja pede.
+
 HOSPEDAR (quem tem a fase)
   1. Abra a fase no editor e clique em "Collab" (topo da tela)
   2. Escolha nome, porta (padrao 7777) e senha opcional -> Hospedar

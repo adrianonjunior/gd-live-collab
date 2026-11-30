@@ -14,6 +14,11 @@ Mod do Geometry Dash (Geode) para editar a mesma fase com até 5 amigos em tempo
 2. Feche o GD, extraia o zip e clique duas vezes em `Instalar.bat`
 3. Veja o `LEIA-ME.txt` do zip para hospedar/entrar
 
+### Preciso instalar o compilador C++?
+**Não.** O mod já vem compilado no zip; Visual Studio/compilador só é necessário para quem for [compilar](#compilar) o código.
+
+Se o Geode pedir para atualizar o **Microsoft Visual C++ Redistributable**, clique em Sim. Isso não é o compilador: é um pacote pequeno da Microsoft (~25 MB) que o **próprio Geode** exige (`MSVCP140.dll`/`VCRUNTIME140.dll`). Quem já usa qualquer mod do Geode já tem e não vê o aviso; o Live Collab não pede nada além do que o Geode já pede.
+
 > Não está no index do Geode: o index não aceita mods escritos majoritariamente com IA, e este foi.
 
 ## Compilar
