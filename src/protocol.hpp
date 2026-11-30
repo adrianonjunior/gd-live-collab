@@ -1,7 +1,7 @@
 // Protocolo do Live Collab. C++ puro (sem GD/Geode) para poder ser testado sozinho.
 //
 // Frame TCP: [u32 tamanho LE][1 byte tipo][payload]
-// Ops (uma por linha):  "A <id hex> <objeto>"  "M <id hex> <objeto>"  "R <id hex>"
+// Ops (uma por linha):  "A <id hex> <objeto>"  "M <id hex> <objeto>"  "R <id hex>"  "S 1 <configuracoes>"
 #pragma once
 #include <charconv>
 #include <cstdint>
@@ -11,7 +11,7 @@
 
 namespace lc {
 
-constexpr uint32_t kProtoVersion = 2; // 2: fantasmas no playtest
+constexpr uint32_t kProtoVersion = 3; // 3: configuracoes ao vivo, status/ping, jogar sem sair da sala
 constexpr size_t kMaxFrame = 32 * 1024 * 1024;
 constexpr size_t kMaxObjectString = 64 * 1024;
 constexpr int kMaxPlayers = 5;
@@ -20,17 +20,23 @@ namespace msg {
     constexpr char Hello = 'H';    // C->S  "proto\nnome\nsenha"
     constexpr char Welcome = 'W';  // S->C  "meuId"
     constexpr char Reject = 'J';   // S->C  motivo
-    constexpr char Snapshot = 'L'; // S->C  "header\nsong\nsongIDs\nsfxIDs\n" + ops A
+    constexpr char Snapshot = 'L'; // S->C  ops (S + A): a fase inteira
     constexpr char Ops = 'O';      // C->S ops | S->C "origem\n" + ops
     constexpr char Hash = 'X';     // S->C  "hash"
     constexpr char Resync = 'Q';   // C->S  (vazio)
-    constexpr char Peers = 'P';    // S->C  "id nome\n..."
+    constexpr char Peers = 'P';    // S->C  "id estado ping nome\n..."
     constexpr char Cursor = 'C';   // C->S "x y" | S->C "id x y"
     constexpr char Ghost = 'G';    // C->S "x y rot icone cor1 cor2" | S->C "id ..." (jogando o playtest)
+    constexpr char State = 'T';    // C->S estado: E editando, T testando (playtest), J jogando (Save and Play)
+    constexpr char Ping = 'Z';     // S->C "ms" | C->S eco do mesmo valor
 }
 
+// As configuracoes da fase (modo, velocidade, mini, musica, cores...) viajam como um "objeto"
+// com id fixo: mesma ordem, mesmo hash e mesmo resync dos objetos.
+constexpr uint64_t kSettingsId = 1;
+
 struct Op {
-    char kind = 0; // 'A' add, 'M' modify, 'R' remove
+    char kind = 0; // 'A' add, 'M' modify, 'R' remove, 'S' configuracoes da fase (id sempre kSettingsId)
     uint64_t id = 0;
     std::string data;
 };
@@ -80,16 +86,17 @@ inline uint64_t objectHash(uint64_t id, std::string_view str) {
 inline bool validObjectString(std::string_view s) {
     if (s.size() < 3 || s.size() > kMaxObjectString) return false;
     if (s.find_first_of(";\n\r") != std::string_view::npos) return false;
-    for (unsigned char c : s) if (c < 0x20 || c > 0x7e) return false;
+    for (unsigned char c : s) if (c < 0x20) return false; // UTF-8 (textos) e permitido
     if (!s.starts_with("1,")) return false;
     auto rest = s.substr(2);
     int objId;
     return parseNum(rest.substr(0, rest.find(',')), objId) && objId >= 1 && objId <= 9999;
 }
 
-// Header da fase (configuracoes/cores) so nao pode quebrar linhas do protocolo.
-inline bool validHeader(std::string_view s) {
-    return s.size() <= kMaxFrame / 2 && s.find_first_of(";\n\r") == std::string_view::npos;
+// Configuracoes: "header<TAB>songID,audioTrack<TAB>songIDs<TAB>sfxIDs". So nao podem quebrar o protocolo.
+inline bool validSettings(std::string_view s) {
+    if (s.size() > kMaxFrame / 2 || s.find_first_of(";\n\r") != std::string_view::npos) return false;
+    return split(s, '\t').size() == 4;
 }
 
 inline void appendOp(std::string& out, Op const& op) {
@@ -121,6 +128,11 @@ inline bool decodeOps(std::string_view text, std::vector<Op>& out) {
         if (!parseNum(idText, op.id, 16) || op.id == 0) return false;
         if (op.kind == 'R') {
             if (sp != std::string_view::npos) return false;
+        } else if (op.kind == 'S') {
+            if (sp == std::string_view::npos || op.id != kSettingsId) return false;
+            auto data = rest.substr(sp + 1);
+            if (!validSettings(data)) return false;
+            op.data = data;
         } else if (op.kind == 'A' || op.kind == 'M') {
             if (sp == std::string_view::npos) return false;
             auto data = rest.substr(sp + 1);

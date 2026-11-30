@@ -35,6 +35,12 @@ static void testProtocol() {
     CHECK(!decodeOps("R zz\n", bad));         // id invalido
     CHECK(!decodeOps("A 0 1,1,2,3\n", bad));  // id zero
     CHECK(sanitizeName("") == "Jogador" && sanitizeName("abc\ndef") == "abcdef");
+    std::vector<Op> st;
+    CHECK(decodeOps("S 1 kA2,1,kA4,2\t123,0\t1,2\t\n", st) && st[0].kind == 'S' && st[0].data == "kA2,1,kA4,2\t123,0\t1,2\t");
+    CHECK(!decodeOps("S 2 kA2,1\t1,0\t\t\n", st));     // id errado
+    CHECK(!decodeOps("S 1 kA2,1\t1,0\n", st));        // faltam campos
+    CHECK(!decodeOps("S 1 kA2;1\t1,0\t\t\n", st));    // ';' quebraria a fase
+    CHECK(validObjectString("1,914,2,10,31,ol\xc3\xa1")); // texto UTF-8
     std::vector<int> ints;
     CHECK(parseInts("10 -20 90 1 3 4", ints, 6) && ints[1] == -20);
     CHECK(!parseInts("10 20 x", ints, 3) && !parseInts("1 2", ints, 3) && !parseInts("", ints, 0));
@@ -93,7 +99,7 @@ struct FakeWorld : World {
         return true;
     }
     void clearAll() override { objs.clear(); }
-    size_t count() const override { return objs.size(); }
+    size_t count() const override { return objs.size() - objs.contains(kSettingsId); } // configuracoes nao contam
 };
 
 struct Link { std::deque<std::pair<char, std::string>> q; }; // TCP: FIFO por direcao
@@ -102,6 +108,7 @@ struct Node {
     FakeWorld world;
     std::unique_ptr<SyncEngine> eng;
     Link toHost, fromHost; // usado pelos clientes
+    int away = 0;          // >0: saiu do editor (Save and Play) por N passos
 };
 
 static void deliverToClient(Node& c, char type, std::string const& data) {
@@ -144,14 +151,17 @@ static void testConvergence(uint32_t seed) {
     }
 
     auto randomEdit = [&](Node& n) {
+        if (n.away) return; // jogando: nao edita
         std::vector<Op> ops;
-        int k = rng() % 3;
-        if (k == 0 || n.world.objs.empty()) {
+        int k = rng() % 4;
+        if (k == 3) { // mudou modo/velocidade/musica/cor
+            ops.push_back({'S', kSettingsId, "kA2," + std::to_string(rng() % 7) + "\t" + std::to_string(rng() % 99) + ",0\t\t"});
+        } else if (k == 0 || n.world.count() == 0) {
             auto id = n.eng->newId();
             ops.push_back({'A', id, "1," + std::to_string(1 + rng() % 900) + ",2," + std::to_string(rng() % 1000)});
         } else {
             auto it = n.world.objs.begin();
-            std::advance(it, rng() % n.world.objs.size());
+            do { it = n.world.objs.begin(); std::advance(it, rng() % n.world.objs.size()); } while (it->first == kSettingsId);
             if (k == 1) ops.push_back({'M', it->first, "1,1,2," + std::to_string(rng() % 100000)});
             else ops.push_back({'R', it->first, ""});
         }
@@ -179,14 +189,28 @@ static void testConvergence(uint32_t seed) {
                 auto [type, p] = c.fromHost.q.front(); c.fromHost.q.pop_front();
                 deliverToClient(c, type, p);
             }
+            if (c.away) continue; // a rede continua chegando, mas ninguem aplica ate voltar
             c.eng->process(c.world, random ? 1 + rng() % 4 : 1u << 30);
             if (c.eng->takeResyncRequest()) c.toHost.q.push_back({msg::Resync, ""});
         }
         // host tambem com fila parcial: ele edita localmente com ops de clientes ainda na fila
-        host.eng->process(host.world, random ? rng() % 3 : 1u << 30);
+        if (!host.away) host.eng->process(host.world, random ? rng() % 3 : 1u << 30);
+    };
+
+    // Save and Play: sai do editor; ao voltar a fase recarregada (velha) e refeita pela sala
+    auto comeBack = [&](Node& n, bool isHost) {
+        n.away = 0;
+        if (isHost) n.eng->hostReload();
+        else { n.eng->clientReload(); n.toHost.q.push_back({msg::Resync, ""}); }
+    };
+    auto tickAway = [&] {
+        if (host.away && --host.away == 0) comeBack(host, true);
+        for (auto& c : clients) if (c.away && --c.away == 0) comeBack(c, false);
+        if (rng() % 300 == 0) { int who = rng() % (kClients + 1); (who == kClients ? host : clients[who]).away = 20 + rng() % 60; }
     };
 
     for (int step = 0; step < 4000; ++step) {
+        tickAway();
         int who = rng() % (kClients + 1);
         if (who == kClients) randomEdit(host); else randomEdit(clients[who]);
         if (step % 50 == 0) for (auto& c : clients) c.fromHost.q.push_back({msg::Hash, std::to_string(host.eng->hash())});
@@ -194,7 +218,9 @@ static void testConvergence(uint32_t seed) {
         if (step == 2500) clients[1].world.objs.clear();     // estado corrompido -> hash detecta
         pump(true);
     }
-    // para de editar e drena tudo (inclui um hash final para pegar corrupcao restante)
+    // para de editar, todo mundo volta ao editor e drena tudo (hash final pega corrupcao restante)
+    if (host.away) comeBack(host, true);
+    for (auto& c : clients) if (c.away) comeBack(c, false);
     for (int r = 0; r < 50; ++r) {
         for (auto& c : clients) c.fromHost.q.push_back({msg::Hash, std::to_string(host.eng->hash())});
         pump(false);
@@ -202,19 +228,26 @@ static void testConvergence(uint32_t seed) {
 
     for (int i = 0; i < kClients; ++i) {
         if (clients[i].world.objs != host.world.objs) {
-            std::printf("FALHOU seed %u: cliente %d divergiu (%zu vs %zu objetos)\n", seed, i,
-                        clients[i].world.objs.size(), host.world.objs.size());
+            std::printf("FALHOU seed %u: cliente %d divergiu (%zu vs %zu objetos; canon host=%zu cliente=%zu; hash %s)\n", seed, i,
+                        clients[i].world.objs.size(), host.world.objs.size(), host.eng->objectCount(),
+                        clients[i].eng->objectCount(), clients[i].eng->hash() == host.eng->hash() ? "igual" : "diferente");
+            for (auto& [id, d] : clients[i].world.objs)
+                if (!host.world.objs.contains(id)) std::printf("  so no cliente: %llx (criador %u)\n", (unsigned long long)id, creatorOf(id));
+            for (auto& [id, d] : host.world.objs)
+                if (!clients[i].world.objs.contains(id)) std::printf("  so no host: %llx\n", (unsigned long long)id);
             std::exit(1);
         }
         CHECK(clients[i].eng->hash() == host.eng->hash());
     }
-    CHECK(host.eng->objectCount() == host.world.objs.size());
+    CHECK(host.eng->objectCount() == host.world.count());
+    CHECK(host.eng->settings() && host.world.objs.contains(kSettingsId) && *host.eng->settings() == host.world.objs[kSettingsId]);
 }
 
-int main() {
+int main(int argc, char** argv) {
     testProtocol();
     testNet();
-    for (uint32_t seed = 1; seed <= 200; ++seed) testConvergence(seed);
-    std::puts("ok convergencia: 200 partidas, 5 jogadores, 4000 edicoes cada");
+    uint32_t games = argc > 1 ? uint32_t(std::atoi(argv[1])) : 200; // ex.: selftest.exe 2000
+    for (uint32_t seed = 1; seed <= games; ++seed) testConvergence(seed);
+    std::printf("ok convergencia: %u partidas, 5 jogadores, 4000 edicoes cada (com configuracoes e Save and Play)\n", games);
     std::puts("TODOS OS TESTES PASSARAM");
 }

@@ -21,7 +21,8 @@ NAO PRECISA DO COMPILADOR
     nada a mais do que o Geode ja pede.
 
 HOSPEDAR (quem tem a fase)
-  1. Abra a fase no editor e clique em "Collab" (topo da tela)
+  1. Abra a fase no editor, aperte Pausa (ESC) e clique em "Collab"
+     (coluna da direita, logo abaixo de "Help")
   2. Escolha nome, porta (padrao 7777) e senha opcional -> Hospedar
   3. Na primeira vez o Windows pergunta sobre o firewall: clique em PERMITIR
      e marque tambem "Redes publicas" (Radmin/Tailscale costumam ser publicas)
@@ -29,25 +30,35 @@ HOSPEDAR (quem tem a fase)
      e a porta. O botao "Collab" mostra isso de novo a qualquer momento.
 
 ENTRAR
-  1. Tela "Criar" (o martelo no menu principal) -> botao "Collab" no canto
+  1. Tela "Criar" (o martelo no menu principal) -> botao redondo "Collab"
+     no canto inferior esquerdo
   2. Digite o IP e a porta do host (e a senha, se tiver) -> Entrar
-  3. A fase do host abre como uma fase nova sua ("Collab <host>")
+  3. A fase do host abre nas suas fases como "Collab <host>". Entrar de novo na
+     mesma sala reaproveita essa fase (o conteudo e trocado pelo da sala).
 
 USANDO
   - Tudo que alguem cria, move, apaga, edita ou desfaz aparece para todos
   - Voce ve o cursor (nome colorido) dos outros
+  - Configuracoes da fase tambem sincronizam na hora: modo de jogo, velocidade,
+    mini, dual, plataforma, musica, cores, fundo/chao, guias e o resto do
+    "Level Settings"
+  - JOGADORES ONLINE: Pausa > Collab (ou Criar > Collab) mostra quem esta na
+    sala, se esta editando, testando ou jogando, e o ping de cada um
   - JOGAR JUNTO: todos podem dar playtest ao mesmo tempo. Quem esta jogando
     aparece para os outros como um "fantasma" (o cubo dele, com o nome em cima).
     O que os outros editarem durante o seu teste entra quando voce parar.
+  - SAVE AND PLAY sem sair da sala: voce joga a fase como estava no momento do
+    clique, os outros continuam editando e veem seu fantasma. Ao sair da fase
+    voce volta direto para o editor, ja com tudo o que mudou enquanto jogava.
   - Desfazer (Ctrl+Z) desfaz as SUAS acoes; se um amigo apagou ou mudou um
     objeto seu, o desfazer daquele objeto sai do historico (evita travar o jogo)
   - Salve a fase normalmente; a copia do host e a oficial
-  - Todos precisam da MESMA versao do mod (v1.1.1); versao diferente e recusada
+  - Todos precisam da MESMA versao do mod (v1.2.0); versao diferente e recusada
 
 LIMITES DESTA VERSAO
-  - Cores, musica e configuracoes da fase sincronizam so na entrada.
-    Mudou depois? Quem entrou sai e entra de novo.
-  - "Salvar e jogar" sai do editor e encerra a sala; use o playtest do editor.
+  - Sair do editor por "Save and Exit"/"Exit" sai da sala (o host encerra a sala).
   - Numa sala o GD continua rodando mesmo minimizado (de proposito: se o host
     pausasse, a sala inteira travava). Saia da sala para ele voltar a pausar.
   - Dois jogadores mexendo no MESMO objeto ao mesmo tempo: vale a ultima edicao.
+  - Dois jogadores pedindo o "proximo grupo livre" no mesmo instante podem
+    receber o mesmo numero de grupo; confira os grupos se isso acontecer.

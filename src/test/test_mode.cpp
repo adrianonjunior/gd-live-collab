@@ -3,7 +3,6 @@
 // Cada um abre o editor, conecta, um bot edita por 20s ao mesmo tempo que o outro,
 // e no fim cada GD grava a fase em %TEMP%\livecollab-<papel>.txt para comparar.
 #include <Geode/Geode.hpp>
-#include <Geode/modify/AppDelegate.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 
 #include "../session.hpp"
@@ -21,8 +20,9 @@ constexpr float kBotSeconds = 20.f;
 class TestDriver : public CCObject {
 public:
     std::string role;
-    float t = 0, botStart = -1, nextAction = 0, playUntil = 0;
-    int plays = 0;
+    float t = 0, botStart = -1, nextAction = 0, playUntil = 0, savePlayUntil = 0;
+    int plays = 0, savePlays = 0, quitLogged = 0;
+    bool quitting = false, editClicked = false;
     bool started = false, dumped = false;
     std::mt19937 rng{std::random_device{}()};
 
@@ -30,11 +30,14 @@ public:
         auto& s = lc::Session::get();
         if (int(t / 5.f) != int((t + dt) / 5.f)) log::info("TESTE {} t={:.0f} bot={:.0f} {}", role, t, botStart, s.debugInfo());
         t += dt;
-        auto editor = LevelEditorLayer::get();
+        // sempre pela cena na tela (nunca um ponteiro guardado do GD)
+        auto scene = CCDirector::get()->getRunningScene();
+        auto editor = scene ? scene->getChildByType<LevelEditorLayer>(0) : nullptr;
+        auto playLayer = scene ? scene->getChildByType<PlayLayer>(0) : nullptr;
 
         if (!started) {
             started = true;
-            if (role == "host") {
+            if (role == "host" || role == "dump") {
                 auto level = GameLevelManager::get()->createNewLevel();
                 level->m_levelName = "LC test host";
                 CCDirector::get()->replaceScene(LevelEditorLayer::scene(level, false));
@@ -45,15 +48,45 @@ public:
             }
             return;
         }
-        if (!editor || !editor->m_editorUI || !editor->getParent()) return;
+        // Save and Play em andamento: joga alguns segundos e volta ao editor
+        if (playLayer) {
+            if (t >= savePlayUntil && !quitting) {
+                quitting = true;
+                log::info("TESTE {}: saindo do Save and Play", role);
+                playLayer->onQuit();
+            }
+            return;
+        }
+        quitting = false;
+        // tela da fase (depois de sair do Save and Play): clica em Editar, como o jogador faria
+        if (auto edit = scene ? scene->getChildByType<EditLevelLayer>(0) : nullptr) {
+            if (!editClicked) {
+                editClicked = true;
+                log::info("TESTE {}: tela da fase, clicando em Editar", role);
+                edit->onEdit(nullptr);
+            }
+            return;
+        }
+        editClicked = false;
+        if (!editor && scene && quitLogged < 12 && int(t * 2) != int((t - dt) * 2)) {
+            ++quitLogged;
+            std::string kids;
+            for (auto ch : CCArrayExt<CCNode*>(scene->getChildren())) kids += std::string(typeid(*ch).name()) + " ";
+            log::info("TESTE {}: cena {} filhos: {}", role, typeid(*scene).name(), kids);
+        }
+        if (!editor || !editor->m_editorUI) return;
+        if (role == "dump") {
+            if (!dumped && t > 3.f) { dumped = true; dumpUI(editor); }
+            return;
+        }
         if (role == "host" && !s.active() && botStart < 0) {
             std::string err;
-            if (!s.host(kPort, "Host", "", err)) log::error("TESTE: host falhou: {}", err);
+            if (!s.host(editor, kPort, "Host", "", err)) log::error("TESTE: host falhou: {}", err);
             // tempo para o cliente entrar (--geode:livecollab-wait=<s>, padrao 10; "join" = quando alguem entrar)
             auto wait = Loader::get()->getLaunchArgument("livecollab-wait").value_or("10");
             botStart = wait == "join" ? 1e9f : t + std::stof(wait);
         }
-        if (role == "host" && botStart > 1e8f && s.playerNames().size() >= 2) botStart = t + 4.f;
+        if (role == "host" && botStart > 1e8f && s.players().size() >= 2) botStart = t + 4.f;
         if (role == "client" && botStart < 0 && s.active()) botStart = t + 4.f;
         if (botStart < 0 || t < botStart) return;
 
@@ -66,13 +99,28 @@ public:
         if (t < botStart + kBotSeconds) {
             if (playing) return;
             if (t >= nextAction) {
-                // ~1 vez a cada 4s: joga um pouco enquanto o outro continua editando
-                if (rng() % 50 == 0) {
+                int r = rng() % 1000;
+                if (r < 20) {
+                    // joga um pouco no editor enquanto o outro continua editando
                     editor->m_editorUI->deselectAll();
                     editor->m_editorUI->onPlaytest(nullptr);
                     playUntil = t + 1.5f + (rng() % 20) / 10.f;
                     ++plays;
                     log::info("TESTE {}: comecou o playtest", role);
+                } else if (r < 45) {
+                    changeSettings(editor);
+                } else if (savePlays == 0 && t > botStart + (role == "host" ? 5.f : 9.f)) {
+                    // Save and Play de verdade: sai do editor, joga a versao salva e volta
+                    ++savePlays;
+                    savePlayUntil = t + 4.f;
+                    editor->m_editorUI->deselectAll();
+                    editor->m_editorUI->onPause(nullptr);
+                    if (auto pause = findPause(editor)) {
+                        log::info("TESTE {}: Save and Play ({}x)", role, savePlays);
+                        pause->onSaveAndPlay(nullptr);
+                    } else {
+                        log::error("TESTE {}: menu de pausa nao encontrado", role);
+                    }
                 } else {
                     botAction(editor);
                 }
@@ -85,6 +133,28 @@ public:
             editor->m_editorUI->deselectAll();
             dump(editor);
         }
+    }
+
+    static EditorPauseLayer* findPause(LevelEditorLayer* editor) {
+        auto scene = CCDirector::get()->getRunningScene();
+        if (auto p = scene->getChildByType<EditorPauseLayer>(0)) return p;
+        return editor->getChildByType<EditorPauseLayer>(0);
+    }
+
+    // modo, velocidade, mini e cor do fundo: tem que chegar igual no outro jogador
+    void changeSettings(LevelEditorLayer* editor) {
+        auto lso = editor->m_levelSettings;
+        lso->m_startMode = int(rng() % 7);
+        lso->m_startSpeed = static_cast<Speed>(rng() % 4);
+        lso->m_startMini = rng() % 2;
+        editor->m_level->m_songID = 0; // musica oficial aleatoria
+        editor->m_level->m_audioTrack = int(rng() % 20);
+        // cor do fundo como a tela de cores do GD faz: na cor "de" do canal, nas configuracoes da fase
+        if (auto bg = lso->m_effectManager ? lso->m_effectManager->getColorAction(1000) : nullptr) {
+            bg->m_fromColor = ccColor3B{GLubyte(rng() % 256), GLubyte(rng() % 256), GLubyte(rng() % 256)};
+            editor->levelSettingsUpdated();
+        }
+        log::info("TESTE {}: mudou configuracoes (modo {}, mini {})", role, lso->m_startMode, lso->m_startMini);
     }
 
     void botAction(LevelEditorLayer* editor) {
@@ -119,10 +189,45 @@ public:
         }
     }
 
+    // Arvore de nos (para posicionar botoes no estilo do GD)
+    static std::string frameName(CCSprite* spr) {
+        auto cache = CCSpriteFrameCache::sharedSpriteFrameCache();
+        for (auto [key, fr] : CCDictionaryExt<std::string, CCSpriteFrame*>(cache->m_pSpriteFrames)) {
+            if (fr->getTexture() == spr->getTexture() && fr->getRect().equals(spr->getTextureRect())) return key;
+        }
+        return "";
+    }
+    static void dumpNode(std::ofstream& f, CCNode* n, int depth) {
+        auto p = n->getPosition();
+        auto c = n->getContentSize();
+        f << std::string(depth * 2, ' ') << typeid(*n).name() << " id=" << n->getID() << " pos=" << p.x << "," << p.y
+          << " size=" << c.width << "x" << c.height << " scale=" << n->getScale() << " z=" << n->getZOrder();
+        if (auto l = typeinfo_cast<CCLabelBMFont*>(n)) f << " text=\"" << l->getString() << "\"";
+        if (auto s = typeinfo_cast<CCSprite*>(n)) f << " frame=" << frameName(s);
+        if (auto b = typeinfo_cast<CCSpriteBatchNode*>(n)) {
+            for (auto [key, tex] : CCDictionaryExt<std::string, CCTexture2D*>(CCTextureCache::sharedTextureCache()->m_pTextures))
+                if (tex == b->getTexture()) f << " texture=" << key;
+            if (b->getChildrenCount()) f << " rect0=" << static_cast<CCSprite*>(b->getChildren()->objectAtIndex(0))->getTextureRect().origin.x
+                << "," << static_cast<CCSprite*>(b->getChildren()->objectAtIndex(0))->getTextureRect().origin.y;
+        }
+        f << "\n";
+        if (depth < 7) for (auto ch : CCArrayExt<CCNode*>(n->getChildren())) dumpNode(f, ch, depth + 1);
+    }
+    void dumpUI(LevelEditorLayer* editor) {
+        std::ofstream f(std::string(std::getenv("TEMP")) + "\\livecollab-dump.txt");
+        auto win = CCDirector::get()->getWinSize();
+        f << "win=" << win.width << "x" << win.height << "\n== EditorPauseLayer\n";
+        dumpNode(f, EditorPauseLayer::create(editor), 0);
+        f << "== CreatorLayer\n";
+        dumpNode(f, CreatorLayer::create(), 0);
+        log::info("TESTE: dump de UI gravado");
+    }
+
     void dump(LevelEditorLayer* editor) {
         std::vector<std::string> lines;
         for (auto o : CCArrayExt<GameObject*>(editor->m_objects)) lines.push_back(o->getSaveString(editor));
         std::sort(lines.begin(), lines.end());
+        lines.insert(lines.begin(), "CONFIG " + lc::Session::get().debugSettings());
         auto path = std::string(std::getenv("TEMP")) + "\\livecollab-" + role + ".txt";
         std::ofstream f(path);
         for (auto& l : lines) f << l << "\n";
@@ -132,13 +237,6 @@ public:
 
 TestDriver* g_driver = nullptr;
 }
-
-// dois GDs na mesma tela: o que perde o foco nao pode pausar
-class $modify(AppDelegate) {
-    void applicationDidEnterBackground() {
-        if (!Loader::get()->getLaunchArgument("livecollab-test")) AppDelegate::applicationDidEnterBackground();
-    }
-};
 
 class $modify(MenuLayer) {
     bool init() {

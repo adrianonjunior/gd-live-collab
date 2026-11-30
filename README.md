@@ -3,9 +3,13 @@
 Mod do Geometry Dash (Geode) para editar a mesma fase com até 5 amigos em tempo real, e jogar ao mesmo tempo.
 
 - Tudo que alguém cria, move, apaga, edita ou desfaz aparece para todos na hora
+- Configurações da fase sincronizam ao vivo: modo, velocidade, mini, música, cores, fundo e o resto do *Level Settings*
 - Cursores dos outros jogadores com nome
 - Playtest simultâneo: quem está jogando aparece para os outros como "fantasma"
+- *Save and Play* sem sair da sala: joga a versão salva naquele momento e volta direto para o editor atualizado
+- Aba de jogadores online (status editando/testando/jogando e ping)
 - Um jogador hospeda (o servidor fica dentro do mod); os outros entram por IP via Radmin VPN ou Tailscale
+- No jogo: **Pausa > Collab** no editor (hospedar / sala) e **Criar > Collab** (entrar)
 
 **Requer:** Geometry Dash 2.2091 (Steam, PC) com Geode 6.1.0. Todos com a mesma versão do mod.
 
@@ -30,8 +34,8 @@ Requer: Visual Studio com C++, Geode CLI e `GEODE_SDK` apontando para o SDK v6.1
 
 ## Testar
 ```powershell
-./test/run-tests.ps1   # sem o jogo: protocolo, rede e 200 partidas simuladas de 5 jogadores
-./test/run-ingame.ps1  # com o jogo (após build -Test): 2 GDs + bots, compara as fases no fim
+./test/run-tests.ps1   # sem o jogo: protocolo, rede e 200 partidas simuladas de 5 jogadores (configurações e Save and Play inclusos)
+./test/run-ingame.ps1  # com o jogo (após build -Test): 2 GDs + bots editando, mudando configurações, testando e dando Save and Play; compara as fases no fim
 ```
 
 ## Arquitetura
@@ -39,8 +43,8 @@ Requer: Visual Studio com C++, Geode CLI e `GEODE_SDK` apontando para o SDK v6.1
 |---|---|
 | `src/protocol.hpp` | formato das mensagens e validação (dado de rede não é confiável) |
 | `src/net.*` | TCP/Winsock numa thread própria, TCP_NODELAY, acorda na hora a cada envio |
-| `src/sync.hpp` | ordem global do host, edições otimistas, hash + resync automático |
+| `src/sync.hpp` | ordem global do host, edições otimistas, configurações da fase, hash + resync automático, recarga após Save and Play |
 | `src/session.*` | liga o editor do GD ao motor: detecta edições comparando estado (sem hook por ferramenta) |
-| `src/ui.cpp` | botões "Collab", popups e GD sem pausar em segundo plano durante uma sala |
+| `src/ui.cpp` | botão no menu de pausa e na tela Criar, popups, aba de jogadores, hooks (Save and Play, segundo plano) |
 | `src/test/test_mode.cpp` | bots do teste no jogo (só com `-Test`) |
 | `dist/` | instalador e leia-me que vão no zip da release |

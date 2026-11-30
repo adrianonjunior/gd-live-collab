@@ -58,7 +58,7 @@ public:
         std::vector<Op> accepted, dropped;
         for (auto& op : ops) {
             bool exists = m_canon.contains(op.id);
-            bool ok = op.kind == 'A' ? (!exists && creatorOf(op.id) == clientId) : exists;
+            bool ok = op.kind == 'S' ? true : op.kind == 'A' ? (!exists && creatorOf(op.id) == clientId) : exists;
             if (!ok) {
                 // objeto ja nao existe aqui: avisa so quem enviou, para ele remover e limpar o pending
                 if (op.kind != 'A') dropped.push_back({'R', op.id, {}});
@@ -86,27 +86,53 @@ public:
     // Host
     std::string snapshotOps() const {
         std::string out;
-        for (auto& [id, data] : m_canon) appendOp(out, {'A', id, data});
+        for (auto& [id, data] : m_canon) appendOp(out, {id == kSettingsId ? 'S' : 'A', id, data});
         return out;
     }
     uint64_t hash() const { return m_hash; }
-    size_t objectCount() const { return m_canon.size(); }
+    size_t objectCount() const { return m_canon.size() - m_canon.contains(kSettingsId); }
+    std::string const* settings() const {
+        auto it = m_canon.find(kSettingsId);
+        return it == m_canon.end() ? nullptr : &it->second;
+    }
+
+    // Host voltando ao editor (Save and Play): refaz o mundo inteiro a partir do canon.
+    // A lista de objetos e montada so quando o Reset e processado: o que o host criar enquanto isso tambem volta.
+    void hostReload() {
+        m_queue.clear();
+        m_queue.push_back({Item::Reset});
+    }
+    // Cliente voltando ao editor: descarta a fila e espera o snapshot que a sessao vai pedir.
+    void clientReload() {
+        m_queue.clear();
+        m_awaitSnapshot = true;
+        m_resyncRequested = true;
+    }
 
     // Aplica a fila no World, no maximo `budget` itens por chamada (evita travar o frame).
     void process(World& world, size_t budget) {
         while (budget-- && !m_queue.empty()) {
             auto item = std::move(m_queue.front());
             m_queue.pop_front();
+            if (m_awaitSnapshot && item.kind != Item::Reset) continue;
             switch (item.kind) {
             case Item::Reset:
                 world.clearAll();
+                m_awaitSnapshot = false;
+                ++m_resets;
+                if (m_host) { // host: o canon e a verdade, so o mundo e refeito a partir dele
+                    std::vector<Item> rebuild;
+                    for (auto& [id, data] : m_canon) rebuild.push_back({Item::Apply, 0, {id == kSettingsId ? 'S' : 'M', id, {}}});
+                    m_queue.insert(m_queue.begin(), rebuild.begin(), rebuild.end());
+                    break;
+                }
                 m_canon.clear();
                 m_pending.clear();
                 m_hash = 0;
                 break;
             case Item::Hash:
                 // canon divergiu, ou o jogo perdeu/ganhou objetos sem passar pelo protocolo
-                if (item.hash != m_hash || (m_pending.empty() && world.count() != m_canon.size()))
+                if (item.hash != m_hash || (m_pending.empty() && world.count() != objectCount()))
                     requestResync();
                 break;
             case Item::Apply:
@@ -115,7 +141,7 @@ public:
                     // apagou o objeto depois que a op entrou na fila, o canon ja reflete isso
                     auto it = m_canon.find(item.op.id);
                     if (it == m_canon.end()) applyTo(world, {'R', item.op.id, {}});
-                    else applyTo(world, {'M', item.op.id, it->second});
+                    else applyTo(world, {item.op.id == kSettingsId ? 'S' : 'M', item.op.id, it->second});
                     break;
                 }
                 updateCanon(item.op);
@@ -126,6 +152,9 @@ public:
     }
 
     bool idle() const { return m_queue.empty(); }
+    // quantos mundos ja foram refeitos (snapshot/reload): a sessao espera esse numero subir
+    uint64_t resets() const { return m_resets; }
+    bool awaitingSnapshot() const { return m_awaitSnapshot; }
     size_t queued() const { return m_queue.size(); }
 
     // Cliente: true uma vez quando precisa pedir snapshot ao host.
@@ -191,6 +220,8 @@ private:
     uint64_t m_hash = 0;
     bool m_resyncRequested = false;
     bool m_resyncWanted = false;
+    bool m_awaitSnapshot = false;
+    uint64_t m_resets = 0;
 };
 
 } // namespace lc
