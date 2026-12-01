@@ -35,6 +35,7 @@ public:
         auto editor = scene ? scene->getChildByType<LevelEditorLayer>(0) : nullptr;
         auto playLayer = scene ? scene->getChildByType<PlayLayer>(0) : nullptr;
 
+        if (role == "reopen") { reopen(editor); return; }
         if (!started) {
             started = true;
             if (role == "editpath") { // same path as a player: level screen -> Edit
@@ -150,6 +151,39 @@ public:
             editor->m_editorUI->deselectAll();
             dump(editor);
         }
+    }
+
+    // Editor -> level screen -> editor again, then OBJ-colored (1004) spikes on screen. A closed
+    // editor that the mod kept alive used to be destroyed inside the new one's init, clearing
+    // GameManager::m_gameLayer and crashing in GameObject::shouldBlendColor.
+    Ref<GJGameLevel> reopenLevel;
+    int reopenStep = 0;
+    float reopenAt = 0;
+    void reopen(LevelEditorLayer* editor) {
+        if (t < reopenAt) return;
+        auto gm = GameManager::get();
+        switch (reopenStep) {
+        case 0: case 2:
+            if (!reopenLevel) { reopenLevel = GameLevelManager::get()->createNewLevel(); reopenLevel->m_levelName = "LC test reopen"; }
+            CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, LevelEditorLayer::scene(reopenLevel, false)));
+            break;
+        case 1:
+            if (!editor) return;
+            CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, EditLevelLayer::scene(reopenLevel)));
+            break;
+        case 3:
+            if (!editor) return;
+            log::info("TEST reopen: gm.gameLayer={} editor={}", (void*)gm->m_gameLayer, (void*)editor);
+            for (int i = 0; i < 60; ++i) editor->createObject(8, CCPoint(15.f + 30.f * i, 105.f), false);
+            break;
+        default:
+            if (!editor) return;
+            editor->m_objectLayer->setPosition({-std::fmod(t * 600.f, 1800.f) * editor->m_objectLayer->getScale(), 0.f});
+            if (reopenStep == 40) log::info("TEST reopen: OK, no crash (gm.gameLayer={})", (void*)gm->m_gameLayer);
+            if (reopenStep > 40) return;
+        }
+        ++reopenStep;
+        reopenAt = t + (reopenStep < 4 ? 2.5f : 0.1f);
     }
 
     static EditorPauseLayer* findPause(LevelEditorLayer* editor) {

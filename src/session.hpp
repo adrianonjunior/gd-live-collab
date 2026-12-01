@@ -33,7 +33,7 @@ public:
     void leave(std::string const& reason = "");
 
     // Hooks
-    void onEditorCreated(LevelEditorLayer* editor) { m_newEditor = editor; }
+    void onEditorExit(); // the attached editor is leaving the stage (still alive right now)
     void prepareForPlay(); // "Save and Play": the room stays open while the player plays the saved version
     bool awayPlaying() const { return m_away; }
 
@@ -125,9 +125,12 @@ private:
     float m_joinTimer = 0;
 
     // editor
-    // Ref: the editor stays valid until we detach it, even if GD already changed scenes
-    geode::Ref<LevelEditorLayer> m_editor;
-    geode::WeakRef<LevelEditorLayer> m_newEditor; // last editor created (EditorUI::init hook)
+    // Never retained: GD alone decides when an editor dies (its destructor clears GameManager's
+    // current-layer pointers, so destroying an old editor late breaks the one on screen).
+    // A watcher child tells us when it leaves the stage, while it is still alive.
+    LevelEditorLayer* m_editor = nullptr;
+    geode::Ref<cocos2d::CCNode> m_watch;
+    bool m_editorLeft = false;
     bool m_playRequested = false; // clicked "Save and Play": leaving the editor does not close the room
     bool m_away = false;          // playing the level outside the editor
     float m_awayTimer = 0;

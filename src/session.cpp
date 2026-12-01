@@ -64,6 +64,22 @@ std::string_view headerValue(std::string_view header, std::string_view key) {
     for (size_t i = 0; i + 1 < parts.size(); i += 2) if (parts[i] == key) return parts[i + 1];
     return {};
 }
+
+// Child of the attached editor: onExit runs when the editor leaves the stage, before GD frees it.
+class EditorWatch : public CCNode {
+public:
+    bool armed = true;
+    static EditorWatch* create() {
+        auto ret = new EditorWatch();
+        ret->init();
+        ret->autorelease();
+        return ret;
+    }
+    void onExit() override {
+        CCNode::onExit();
+        if (std::exchange(armed, false)) Session::get().onEditorExit();
+    }
+};
 }
 
 Session& Session::get() {
@@ -121,7 +137,7 @@ void Session::leave(std::string const& reason) {
     m_players.clear();
     m_nextClient = 2;
     m_welcomed = m_levelOpened = false;
-    m_playRequested = m_away = false;
+    m_playRequested = m_away = m_editorLeft = false;
     m_awayLevel = nullptr;
     m_roomLevel = nullptr;
     m_reloadUntilReset = 0;
@@ -130,7 +146,18 @@ void Session::leave(std::string const& reason) {
     if (!reason.empty()) notify(reason);
 }
 
+void Session::onEditorExit() {
+    if (!m_editor) return;
+    // the editor is still alive here: take our nodes and references out now (only our own nodes,
+    // never the editor's direct children, which cocos is iterating right now)
+    detachEditor();
+    m_editorLeft = true;
+}
+
 void Session::detachEditor() {
+    if (auto watch = static_cast<EditorWatch*>(m_watch.data()); watch && std::exchange(watch->armed, false))
+        watch->removeFromParent(); // editor still on stage (leave() from our update)
+    m_watch = nullptr;
     detachVisuals();
     m_byObj.clear();
     m_byId.clear();
@@ -188,10 +215,9 @@ void Session::update(float dt) {
         return;
     }
 
-    // Left the editor (the scene was destroyed and the editor lost its parent)
-    if (m_editor && !m_editor->getParent()) {
+    // Left the editor (EditorWatch already detached us while it was still alive)
+    if (std::exchange(m_editorLeft, false)) {
         if (m_playRequested) {
-            detachEditor();
             m_playRequested = false;
             m_away = true;
             m_awayTimer = 0;
@@ -203,8 +229,9 @@ void Session::update(float dt) {
     }
     // A (new) editor showed up and is on screen: first time for a client, or back from Save and Play
     if (!m_editor) {
-        auto fresh = m_newEditor.lock();
-        bool ready = fresh && fresh->m_editorUI && fresh->getParent() && fresh->isRunning() &&
+        auto scene = CCDirector::get()->getRunningScene();
+        auto fresh = scene && !typeinfo_cast<CCTransitionScene*>(scene) ? scene->getChildByType<LevelEditorLayer>(0) : nullptr;
+        bool ready = fresh && fresh->m_editorUI && fresh->isRunning() &&
                      (!m_roomLevel || fresh->m_level == m_roomLevel.data()); // never another level of the player
         if (ready && (m_away || m_levelOpened)) {
             attach(fresh, m_away);
@@ -544,6 +571,9 @@ void Session::openReceivedLevel(std::vector<Op> const& snapshot) {
 
 void Session::attach(LevelEditorLayer* editor, bool reload) {
     m_editor = editor;
+    m_editorLeft = false;
+    m_watch = EditorWatch::create();
+    editor->addChild(m_watch);
     m_roomLevel = editor->m_level;
     m_byObj.clear();
     m_byId.clear();
@@ -583,7 +613,7 @@ void Session::attach(LevelEditorLayer* editor, bool reload) {
 }
 
 std::string Session::serialize(GameObject* obj) {
-    std::string s = obj->getSaveString(m_editor.data());
+    std::string s = obj->getSaveString(m_editor);
     while (!s.empty() && (s.back() == ';' || s.back() == '\n')) s.pop_back();
     return s;
 }

@@ -1,6 +1,7 @@
 # Changelog
 
-## Unreleased
+## v1.2.1
+- **Fix: crash when opening the editor again** (for example after a room closed): the mod kept the closed editor alive and it was destroyed inside the new one, leaving GD without a current layer (crash in `GameObject::shouldBlendColor` / `createObject`). The mod no longer keeps editors alive at all.
 - Whole project in English: in-game text, installer, docs and code.
 - New logo (also shown as the mod icon in Geode) and README banner.
 - Release zip now ships `Install.bat` and `README.txt`.

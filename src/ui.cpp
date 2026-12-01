@@ -258,12 +258,6 @@ CCMenu* findSettingsMenu(CCNode* layer) {
 } // namespace
 
 class $modify(CollabEditorUI, EditorUI) {
-    bool init(LevelEditorLayer* editor) {
-        if (!EditorUI::init(editor)) return false;
-        Session::get().onEditorCreated(editor);
-        return true;
-    }
-
     // undo/redo touch objects outside the selection: check everything over the next frames
     void undoLastAction(CCObject* sender) {
         EditorUI::undoLastAction(sender);

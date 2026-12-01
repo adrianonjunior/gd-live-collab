@@ -5,7 +5,7 @@
     },
     "id": "livecollab.editor",
     "name": "Live Collab",
-    "version": "v1.2.0",
+    "version": "v1.2.1",
     "developer": "LiveCollab",
     "description": "Build the same level with up to 5 friends in real time.",
     "repository": "https://github.com/adrianonjunior/gd-live-collab"
