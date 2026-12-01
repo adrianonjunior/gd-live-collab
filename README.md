@@ -1,50 +1,143 @@
-# Live Collab
+<p align="center">
+  <img src="assets/banner.png" alt="Live Collab: build Geometry Dash levels together, in real time" width="100%">
+</p>
 
-Mod do Geometry Dash (Geode) para editar a mesma fase com até 5 amigos em tempo real, e jogar ao mesmo tempo.
+<p align="center">
+  <a href="../../releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/adrianonjunior/gd-live-collab?style=for-the-badge&color=ff4fe6&label=release"></a>
+  <a href="../../releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/adrianonjunior/gd-live-collab/total?style=for-the-badge&color=3ef0ff"></a>
+  <img alt="Geometry Dash 2.2091" src="https://img.shields.io/badge/Geometry%20Dash-2.2091-b6ff4a?style=for-the-badge">
+  <img alt="Geode 6.1.0" src="https://img.shields.io/badge/Geode-6.1.0-a259ff?style=for-the-badge">
+  <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-24104f?style=for-the-badge">
+</p>
 
-- Tudo que alguém cria, move, apaga, edita ou desfaz aparece para todos na hora
-- Configurações da fase sincronizam ao vivo: modo, velocidade, mini, música, cores, fundo e o resto do *Level Settings*
-- Cursores dos outros jogadores com nome
-- Playtest simultâneo: quem está jogando aparece para os outros como "fantasma"
-- *Save and Play* sem sair da sala: joga a versão salva naquele momento e volta direto para o editor atualizado
-- Aba de jogadores online (status editando/testando/jogando e ping)
-- Um jogador hospeda (o servidor fica dentro do mod); os outros entram por IP via Radmin VPN ou Tailscale
-- No jogo: **Pausa > Collab** no editor (hospedar / sala) e **Criar > Collab** (entrar)
+<p align="center">
+  <b>Live Collab</b> is a <a href="https://geode-sdk.org">Geode</a> mod that lets <b>up to 5 players edit the same level at the same time</b>,<br>
+  see each other's cursors, change level settings live, and playtest together without ever leaving the room.
+</p>
 
-**Requer:** Geometry Dash 2.2091 (Steam, PC) com Geode 6.1.0. Todos com a mesma versão do mod.
+<p align="center">
+  <a href="../../releases/latest"><b>Download</b></a> ·
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-faq">FAQ</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-## Instalar
-1. Baixe o `LiveCollab-vX.Y.Z.zip` em [Releases](../../releases)
-2. Feche o GD, extraia o zip e clique duas vezes em `Instalar.bat`
-3. Veja o `LEIA-ME.txt` do zip para hospedar/entrar
+---
 
-### Preciso instalar o compilador C++?
-**Não.** O mod já vem compilado no zip; Visual Studio/compilador só é necessário para quem for [compilar](#compilar) o código.
+## ✨ Features
 
-Se o Geode pedir para atualizar o **Microsoft Visual C++ Redistributable**, clique em Sim. Isso não é o compilador: é um pacote pequeno da Microsoft (~25 MB) que o **próprio Geode** exige (`MSVCP140.dll`/`VCRUNTIME140.dll`). Quem já usa qualquer mod do Geode já tem e não vê o aviso; o Live Collab não pede nada além do que o Geode já pede.
-
-> Não está no index do Geode: o index não aceita mods escritos majoritariamente com IA, e este foi.
-
-## Compilar
-```powershell
-./build.ps1          # Release: instala no GD e gera o zip da release
-./build.ps1 -Test    # inclui o modo de teste com bots (não distribua esse)
-```
-Requer: Visual Studio com C++, Geode CLI e `GEODE_SDK` apontando para o SDK v6.1.0.
-
-## Testar
-```powershell
-./test/run-tests.ps1   # sem o jogo: protocolo, rede e 200 partidas simuladas de 5 jogadores (configurações e Save and Play inclusos)
-./test/run-ingame.ps1  # com o jogo (após build -Test): 2 GDs + bots editando, mudando configurações, testando e dando Save and Play; compara as fases no fim
-```
-
-## Arquitetura
-| Arquivo | Papel |
+| | |
 |---|---|
-| `src/protocol.hpp` | formato das mensagens e validação (dado de rede não é confiável) |
-| `src/net.*` | TCP/Winsock numa thread própria, TCP_NODELAY, acorda na hora a cada envio |
-| `src/sync.hpp` | ordem global do host, edições otimistas, configurações da fase, hash + resync automático, recarga após Save and Play |
-| `src/session.*` | liga o editor do GD ao motor: detecta edições comparando estado (sem hook por ferramenta) |
-| `src/ui.cpp` | botão no menu de pausa e na tela Criar, popups, aba de jogadores, hooks (Save and Play, segundo plano) |
-| `src/test/test_mode.cpp` | bots do teste no jogo (só com `-Test`) |
-| `dist/` | instalador e leia-me que vão no zip da release |
+| ⚡ **Real-time editing** | Everything anyone creates, moves, rotates, deletes, edits or undoes shows up for everyone instantly. |
+| 🎛️ **Live level settings** | Game mode, speed, mini, dual, platformer, song, colors, background, ground, guidelines and the rest of *Level Settings*. |
+| 🖱️ **Named cursors** | See where every friend is working, with a colored name tag. |
+| 👻 **Play together** | Everyone can playtest at the same time; whoever is playing shows up for the others as a ghost icon. |
+| ▶️ **Save and Play in the room** | Play the level as it was when you clicked, then land back in the editor with everything your friends changed meanwhile. |
+| 👥 **Players tab** | Who is online, whether they are editing, testing or playing, and their ping. |
+| 🏠 **Self-hosted** | One player hosts (the server lives inside the mod); friends join by IP over Radmin VPN or Tailscale. No accounts, no third-party servers. |
+| 🪶 **Light** | ~170 KB, no extra dependencies, networking on its own thread so the game never waits on the network. |
+
+## 📦 Requirements
+
+- **Geometry Dash 2.2091** (Steam, Windows)
+- **[Geode](https://geode-sdk.org) 6.1.0**
+- Everyone in the room on the **same mod version**
+- A virtual LAN between players: **[Radmin VPN](https://www.radmin-vpn.com/)** or **[Tailscale](https://tailscale.com/)** (both free)
+
+## 🚀 Quick start
+
+### Install
+1. Download `LiveCollab-vX.Y.Z.zip` from the [latest release](../../releases/latest).
+2. Close Geometry Dash, extract the zip and double-click **`Install.bat`**.
+3. Open the game. If Geode asks to update the *Microsoft Visual C++ Redistributable*, click **Yes** (see [FAQ](#-faq)).
+
+<details>
+<summary>Manual install</summary>
+
+Copy `livecollab.editor.geode` into `Geometry Dash\geode\mods` and start the game.
+</details>
+
+### Host a room
+1. Open your level in the editor, press **Pause (Esc) → Collab** (right column, below *Help*).
+2. Pick a name, a port (default `7777`) and an optional password → **Host**.
+3. The first time, Windows asks about the firewall: click **Allow** and also tick **Public networks** (Radmin/Tailscale are usually public).
+4. Send your friends the IP shown in the window (`26.x` = Radmin, `100.x` = Tailscale) and the port.
+
+### Join a room
+1. Main menu → **Create** (the hammer) → round **Collab** button, bottom-left.
+2. Type the host's IP and port (and password, if any) → **Join**.
+3. The host's level opens in your levels as **`Collab <host>`**. Joining the same room again reuses that level.
+
+## 🧠 How it works
+
+```mermaid
+flowchart LR
+    subgraph Host["Host (the level owner)"]
+        HE[Editor] --> HS[Sync engine<br/>global order + canon]
+    end
+    C1[Friend 1] <-- "edits / ordered edits" --> HS
+    C2[Friend 2] <-- "edits / ordered edits" --> HS
+    C3[Friend 3] <-- "edits / ordered edits" --> HS
+    HS -. "hash every 2 s<br/>auto resync on mismatch" .-> C1 & C2 & C3
+```
+
+- **One global order.** The host orders every edit and sends it to everyone, sender included, so all players apply the same changes in the same sequence.
+- **Optimistic and instant.** Your own edits appear immediately; while one is in flight, older remote edits to that object are ignored, so yours wins.
+- **Self-healing.** The host broadcasts a hash of the level every 2 seconds. If a client ever drifts, it silently pulls a fresh snapshot.
+- **No per-tool hooks.** Edits are detected by comparing editor state (pointer diff, selection fingerprints, a round-robin check), so every editor tool, including ones from other mods, just works.
+- **Untrusted input is validated.** Every network message is checked before it touches the game.
+
+## ❓ FAQ
+
+**Do I need a C++ compiler or Visual Studio?**
+No. The mod ships precompiled in the zip. A compiler is only needed if you want to [build it yourself](#-building).
+
+**Geode asked me to update the "Microsoft Visual C++ Redistributable". Is that the compiler?**
+No. It is a small Microsoft package (~25 MB, one click) that **Geode itself** needs (`MSVCP140.dll` / `VCRUNTIME140.dll`). Anyone already using Geode mods has it. Live Collab asks for nothing beyond what Geode already needs.
+
+**Can I use it on Android / macOS / with Hamachi?**
+Windows only for now. Any VPN that puts players on the same virtual network works; Radmin VPN and Tailscale are the tested ones.
+
+**Why isn't it on the Geode mod index?**
+The index does not accept mods written mostly with AI, and this one was. Install it from the releases instead.
+
+## ⚠️ Known limitations
+
+- Leaving the editor with *Save and Exit* / *Exit* leaves the room (if you are the host, it closes the room).
+- While in a room, the game keeps running when minimized, on purpose: a paused host would freeze everyone.
+- Two players editing the **same object** at the same moment: the last edit wins.
+- Two players asking for "next free group" at the same instant can get the same group ID.
+
+## 🛠️ Building
+
+```powershell
+./build.ps1          # release build: installs into GD and creates the release zip
+./build.ps1 -Test    # also includes the bot test mode (do not distribute this one)
+```
+
+Requires Visual Studio with *Desktop development with C++*, the [Geode CLI](https://docs.geode-sdk.org/getting-started/geode-cli) and `GEODE_SDK` pointing to SDK v6.1.0.
+
+## 🧪 Testing
+
+```powershell
+./test/run-tests.ps1   # no game needed: protocol, network and 200 simulated 5-player games (settings and Save and Play included)
+./test/run-ingame.ps1  # with the game (after build -Test): 2 GDs + bots editing, changing settings, testing and using Save and Play; compares both levels at the end
+```
+
+## 🗂️ Project layout
+
+| Path | Role |
+|---|---|
+| `src/protocol.hpp` | Message format and validation (network data is untrusted) |
+| `src/net.*` | Winsock TCP on its own thread, `TCP_NODELAY`, wakes instantly on every send |
+| `src/sync.hpp` | Host global order, optimistic edits, level settings, hash + auto resync, reload after Save and Play |
+| `src/session.*` | Bridges the GD editor and the engine: detects edits by comparing state |
+| `src/ui.cpp` | Pause-menu and Create-screen buttons, popups, players tab, lifecycle hooks |
+| `src/test/test_mode.cpp` | In-game test bots (only with `-Test`) |
+| `test/` | Self-test and in-game test scripts |
+| `dist/` | Installer and readme shipped in the release zip |
+| `assets/` | Logo and banner (SVG sources + PNG) |
+
+## 🐞 Reporting bugs
+
+Open an [issue](../../issues/new/choose) and attach your Geode log (`Geometry Dash\geode\logs`, the newest file) and, if the game crashed, the newest file in `Geometry Dash\geode\crashlogs`.

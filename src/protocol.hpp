@@ -1,7 +1,7 @@
-// Protocolo do Live Collab. C++ puro (sem GD/Geode) para poder ser testado sozinho.
+// Live Collab protocol. Plain C++ (no GD/Geode) so it can be tested on its own.
 //
-// Frame TCP: [u32 tamanho LE][1 byte tipo][payload]
-// Ops (uma por linha):  "A <id hex> <objeto>"  "M <id hex> <objeto>"  "R <id hex>"  "S 1 <configuracoes>"
+// TCP frame: [u32 length LE][1 byte type][payload]
+// Ops (one per line):  "A <hex id> <object>"  "M <hex id> <object>"  "R <hex id>"  "S 1 <settings>"
 #pragma once
 #include <charconv>
 #include <cstdint>
@@ -11,32 +11,32 @@
 
 namespace lc {
 
-constexpr uint32_t kProtoVersion = 3; // 3: configuracoes ao vivo, status/ping, jogar sem sair da sala
+constexpr uint32_t kProtoVersion = 3; // 3: live settings, status/ping, play without leaving the room
 constexpr size_t kMaxFrame = 32 * 1024 * 1024;
 constexpr size_t kMaxObjectString = 64 * 1024;
 constexpr int kMaxPlayers = 5;
 
 namespace msg {
-    constexpr char Hello = 'H';    // C->S  "proto\nnome\nsenha"
-    constexpr char Welcome = 'W';  // S->C  "meuId"
-    constexpr char Reject = 'J';   // S->C  motivo
-    constexpr char Snapshot = 'L'; // S->C  ops (S + A): a fase inteira
-    constexpr char Ops = 'O';      // C->S ops | S->C "origem\n" + ops
+    constexpr char Hello = 'H';    // C->S  "proto\nname\npassword"
+    constexpr char Welcome = 'W';  // S->C  "myId"
+    constexpr char Reject = 'J';   // S->C  reason
+    constexpr char Snapshot = 'L'; // S->C  ops (S + A): the whole level
+    constexpr char Ops = 'O';      // C->S ops | S->C "origin\n" + ops
     constexpr char Hash = 'X';     // S->C  "hash"
-    constexpr char Resync = 'Q';   // C->S  (vazio)
-    constexpr char Peers = 'P';    // S->C  "id estado ping nome\n..."
+    constexpr char Resync = 'Q';   // C->S  (empty)
+    constexpr char Peers = 'P';    // S->C  "id state ping name\n..."
     constexpr char Cursor = 'C';   // C->S "x y" | S->C "id x y"
-    constexpr char Ghost = 'G';    // C->S "x y rot icone cor1 cor2" | S->C "id ..." (jogando o playtest)
-    constexpr char State = 'T';    // C->S estado: E editando, T testando (playtest), J jogando (Save and Play)
-    constexpr char Ping = 'Z';     // S->C "ms" | C->S eco do mesmo valor
+    constexpr char Ghost = 'G';    // C->S "x y rot icon color1 color2" | S->C "id ..." (while playing)
+    constexpr char State = 'T';    // C->S state: E editing, T testing (playtest), J playing (Save and Play)
+    constexpr char Ping = 'Z';     // S->C "ms" | C->S echo of the same value
 }
 
-// As configuracoes da fase (modo, velocidade, mini, musica, cores...) viajam como um "objeto"
-// com id fixo: mesma ordem, mesmo hash e mesmo resync dos objetos.
+// Level settings (mode, speed, mini, music, colors...) travel as an "object" with a fixed id:
+// same ordering, same hash and same resync as objects.
 constexpr uint64_t kSettingsId = 1;
 
 struct Op {
-    char kind = 0; // 'A' add, 'M' modify, 'R' remove, 'S' configuracoes da fase (id sempre kSettingsId)
+    char kind = 0; // 'A' add, 'M' modify, 'R' remove, 'S' level settings (id always kSettingsId)
     uint64_t id = 0;
     std::string data;
 };
@@ -60,7 +60,7 @@ inline bool parseNum(std::string_view s, T& out, int base = 10) {
     return ec == std::errc() && p == s.data() + s.size();
 }
 
-// "a b c ..." de inteiros; false se a quantidade ou algum numero for invalido
+// "a b c ..." integers; false if the count or any number is invalid
 inline bool parseInts(std::string_view s, std::vector<int>& out, size_t count) {
     out.clear();
     for (auto part : split(s, ' ')) {
@@ -76,24 +76,24 @@ inline uint64_t fnv1a(std::string_view s, uint64_t h = 1469598103934665603ull) {
     return h;
 }
 
-// Hash de um objeto para o hash da fase (soma comutativa: ordem nao importa).
+// Per-object hash for the level hash (commutative sum: order does not matter).
 inline uint64_t objectHash(uint64_t id, std::string_view str) {
     return fnv1a(str, fnv1a(std::string_view(reinterpret_cast<char const*>(&id), sizeof id)));
 }
 
-// String de objeto do GD: "1,<id>,2,<x>,...". Rejeita o que poderia quebrar o parser do jogo
-// ou o protocolo; nao valida cada valor (alguns campos do GD tem formatos proprios).
+// GD object string: "1,<id>,2,<x>,...". Rejects whatever could break the game's parser
+// or the protocol; does not validate each value (some GD fields have their own formats).
 inline bool validObjectString(std::string_view s) {
     if (s.size() < 3 || s.size() > kMaxObjectString) return false;
     if (s.find_first_of(";\n\r") != std::string_view::npos) return false;
-    for (unsigned char c : s) if (c < 0x20) return false; // UTF-8 (textos) e permitido
+    for (unsigned char c : s) if (c < 0x20) return false; // UTF-8 (text objects) is allowed
     if (!s.starts_with("1,")) return false;
     auto rest = s.substr(2);
     int objId;
     return parseNum(rest.substr(0, rest.find(',')), objId) && objId >= 1 && objId <= 9999;
 }
 
-// Configuracoes: "header<TAB>songID,audioTrack<TAB>songIDs<TAB>sfxIDs". So nao podem quebrar o protocolo.
+// Settings: "header<TAB>songID,audioTrack<TAB>songIDs<TAB>sfxIDs". They just must not break the protocol.
 inline bool validSettings(std::string_view s) {
     if (s.size() > kMaxFrame / 2 || s.find_first_of(";\n\r") != std::string_view::npos) return false;
     return split(s, '\t').size() == 4;
@@ -115,7 +115,7 @@ inline std::string encodeOps(std::vector<Op> const& ops) {
     return out;
 }
 
-// Decodifica e valida. Qualquer linha invalida invalida o lote inteiro (dado nao confiavel).
+// Decodes and validates. Any invalid line invalidates the whole batch (untrusted data).
 inline bool decodeOps(std::string_view text, std::vector<Op>& out) {
     for (auto line : split(text, '\n')) {
         if (line.empty()) continue;
@@ -148,14 +148,14 @@ inline bool decodeOps(std::string_view text, std::vector<Op>& out) {
 
 inline uint32_t creatorOf(uint64_t id) { return static_cast<uint32_t>(id >> 32); }
 
-// Nome exibido: ate 20 caracteres imprimiveis, sem quebrar o protocolo.
+// Display name: up to 20 printable characters, never breaking the protocol.
 inline std::string sanitizeName(std::string_view s) {
     std::string out;
     for (unsigned char c : s) {
         if (out.size() >= 20) break;
         if (c >= 0x20 && c <= 0x7e) out += static_cast<char>(c);
     }
-    return out.empty() ? "Jogador" : out;
+    return out.empty() ? "Player" : out;
 }
 
 } // namespace lc

@@ -1,4 +1,4 @@
-// Sessao: liga o editor do GD (World) ao motor de sync e a rede.
+// Session: connects the GD editor (World) to the sync engine and the network.
 #pragma once
 #include <Geode/Geode.hpp>
 
@@ -16,8 +16,8 @@ public:
 
     struct Player {
         std::string name;
-        char state = 'E'; // E editando, T testando (playtest no editor), J jogando (Save and Play)
-        int ping = -1;    // ms ate o host (-1 = ainda nao medido; host = 0)
+        char state = 'E'; // E editing, T testing (editor playtest), J playing (Save and Play)
+        int ping = -1;    // ms to the host (-1 = not measured yet; host = 0)
     };
 
     static Session& get();
@@ -26,22 +26,22 @@ public:
     Role role() const { return m_role; }
     uint32_t myId() const { return m_engine ? m_engine->myId() : 0; }
 
-    // Host: precisa de um editor aberto.
+    // Host: needs an open editor.
     bool host(LevelEditorLayer* editor, uint16_t port, std::string name, std::string password, std::string& err);
-    // Cliente: chamado fora do editor; abre (ou reaproveita) a fase "Collab <host>" ao receber o snapshot.
+    // Client: called outside the editor; opens (or reuses) the "Collab <host>" level when the snapshot arrives.
     void join(std::string address, uint16_t port, std::string name, std::string password);
     void leave(std::string const& reason = "");
 
     // Hooks
     void onEditorCreated(LevelEditorLayer* editor) { m_newEditor = editor; }
-    void prepareForPlay(); // "Save and Play": a sala continua enquanto o jogador joga a versao salva
+    void prepareForPlay(); // "Save and Play": the room stays open while the player plays the saved version
     bool awayPlaying() const { return m_away; }
 
     std::map<uint32_t, Player> const& players() const { return m_players; }
     uint16_t port() const { return m_port; }
     void requestFullScan() { m_fullScan = true; }
     std::string debugInfo() const;
-    std::string debugSettings() { return m_editor ? currentSettings() : ""; } // teste: compara entre jogadores
+    std::string debugSettings() { return m_editor ? currentSettings() : ""; } // test: compared between players
 
     // World
     bool apply(Op const& op) override;
@@ -102,7 +102,7 @@ private:
     void setCursor(uint32_t id, float x, float y);
     void updateGhosts(float dt);
     void sendGhost(PlayerObject* player, float dt);
-    void setGhost(uint32_t id, std::vector<int> const& v); // x y rot icone cor1 cor2
+    void setGhost(uint32_t id, std::vector<int> const& v); // x y rot icon color1 color2
     void updateStatus(float dt);
 
     Role m_role = Role::None;
@@ -110,36 +110,36 @@ private:
     std::unique_ptr<SyncEngine> m_engine;
     std::string m_name, m_password;
     uint16_t m_port = 0;
-    std::map<uint32_t, Player> m_players; // todos, inclusive eu e o host
+    std::map<uint32_t, Player> m_players; // everyone, including me and the host
     char m_myState = 'E';
 
     // host
-    std::map<int, uint32_t> m_peerToClient; // peer de rede -> id do jogador (so apos o Hello)
+    std::map<int, uint32_t> m_peerToClient; // network peer -> player id (only after the Hello)
     std::map<uint32_t, int> m_clientToPeer;
     uint32_t m_nextClient = 2;
     float m_hashTimer = 0, m_pingTimer = 0;
 
-    // cliente
+    // client
     bool m_welcomed = false;
     bool m_levelOpened = false;
     float m_joinTimer = 0;
 
     // editor
-    // Ref: o editor continua valido ate o desanexarmos, mesmo que o GD ja tenha trocado de cena
+    // Ref: the editor stays valid until we detach it, even if GD already changed scenes
     geode::Ref<LevelEditorLayer> m_editor;
-    geode::WeakRef<LevelEditorLayer> m_newEditor; // ultimo editor criado (hook do EditorUI::init)
-    bool m_playRequested = false; // clicou "Save and Play": sair do editor nao encerra a sala
-    bool m_away = false;          // jogando a fase fora do editor
+    geode::WeakRef<LevelEditorLayer> m_newEditor; // last editor created (EditorUI::init hook)
+    bool m_playRequested = false; // clicked "Save and Play": leaving the editor does not close the room
+    bool m_away = false;          // playing the level outside the editor
     float m_awayTimer = 0;
     int m_returnTries = 0;
-    geode::Ref<GJGameLevel> m_awayLevel; // fase que esta sendo jogada (para voltar ao editor dela)
-    geode::Ref<GJGameLevel> m_roomLevel; // a fase da sala: so um editor dela e anexado
-    uint64_t m_reloadUntilReset = 0; // >0: fase recarregada; nao escaneia ate o motor refazer o mundo
+    geode::Ref<GJGameLevel> m_awayLevel; // level being played (to return to its editor)
+    geode::Ref<GJGameLevel> m_roomLevel; // the room level: only an editor of it gets attached
+    uint64_t m_reloadUntilReset = 0; // >0: level reloaded; do not scan until the engine rebuilds the world
 
     std::unordered_map<GameObject*, Tracked> m_byObj;
-    std::unordered_map<uint64_t, geode::Ref<GameObject>> m_byId; // Ref: endereco nao e reaproveitado
+    std::unordered_map<uint64_t, geode::Ref<GameObject>> m_byId; // Ref: the address is not reused
     std::unordered_set<GameObject*> m_prevSel, m_dirty;
-    // objetos que edicoes remotas tiraram do editor neste frame (Ref: endereco valido ate limpar o undo)
+    // objects remote edits removed from the editor this frame (Ref: address valid until undo is purged)
     std::vector<geode::Ref<GameObject>> m_removedRemote;
     bool m_clearUndo = false;
     unsigned m_lastCount = 0;
@@ -149,7 +149,7 @@ private:
     int m_settle = 0;
     std::string m_lastSettings;
 
-    // presenca
+    // presence
     std::map<uint32_t, Cursor> m_cursors;
     std::map<uint32_t, Ghost> m_ghosts;
     float m_ghostTimer = 0;

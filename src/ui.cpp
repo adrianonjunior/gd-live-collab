@@ -1,5 +1,5 @@
-// Interface: botao "Collab" no menu de pausa do editor (hospedar / sala) e na tela Criar (entrar),
-// aba de jogadores online e os hooks de ciclo de vida (editor criado, Save and Play, segundo plano).
+// UI: "Collab" button in the editor pause menu (host / room) and on the Create screen (join),
+// online players tab and the lifecycle hooks (editor created, Save and Play, background).
 #include <Geode/Geode.hpp>
 #include <Geode/modify/AppDelegate.hpp>
 #include <Geode/modify/CreatorLayer.hpp>
@@ -63,27 +63,27 @@ class HostPopup : public FormPopup {
     bool init(LevelEditorLayer* editor) {
         if (!Popup::init(320, 250)) return false;
         m_editor = editor;
-        setTitle("Live Collab - Hospedar");
-        m_nameIn = addRow("Nome", savedName(), "Seu nome");
+        setTitle("Live Collab - Host");
+        m_nameIn = addRow("Name", savedName(), "Your name");
         m_nameIn->setMaxCharCount(20);
-        m_portIn = addRow("Porta", Mod::get()->getSavedValue<std::string>("port", "7777"), "7777");
+        m_portIn = addRow("Port", Mod::get()->getSavedValue<std::string>("port", "7777"), "7777");
         m_portIn->setCommonFilter(CommonFilter::Uint);
         m_portIn->setMaxCharCount(5);
-        m_passIn = addRow("Senha", "", "(opcional)");
+        m_passIn = addRow("Password", "", "(optional)");
         m_passIn->setPasswordMode(true);
 
         auto ips = lc::Net::localIPv4s();
-        std::string note = "Seus IPs (Radmin/Tailscale primeiro):\n";
+        std::string note = "Your IPs (Radmin/Tailscale first):\n";
         for (size_t i = 0; i < ips.size() && i < 3; ++i) note += ips[i] + "  ";
         addNote(note, 70);
-        addAction("Hospedar", [this] { onHost(); });
+        addAction("Host", [this] { onHost(); });
         return true;
     }
 
     void onHost() {
         uint16_t port;
         if (!parsePort(m_portIn->getString(), port)) {
-            FLAlertLayer::create("Live Collab", "Porta invalida (use 1024 a 65535).", "OK")->show();
+            FLAlertLayer::create("Live Collab", "Invalid port (use 1024 to 65535).", "OK")->show();
             return;
         }
         Mod::get()->setSavedValue("name", m_nameIn->getString());
@@ -94,7 +94,7 @@ class HostPopup : public FormPopup {
             return;
         }
         auto ips = lc::Net::localIPv4s();
-        Notification::create("Sala aberta: " + (ips.empty() ? "?" : ips[0]) + ":" + std::to_string(port),
+        Notification::create("Room open: " + (ips.empty() ? "?" : ips[0]) + ":" + std::to_string(port),
                              NotificationIcon::Success)->show();
         onClose(nullptr);
     }
@@ -113,19 +113,19 @@ class JoinPopup : public FormPopup {
 
     bool init() {
         if (!Popup::init(320, 270)) return false;
-        setTitle("Live Collab - Entrar");
-        m_nameIn = addRow("Nome", savedName(), "Seu nome");
+        setTitle("Live Collab - Join");
+        m_nameIn = addRow("Name", savedName(), "Your name");
         m_nameIn->setMaxCharCount(20);
-        m_ipIn = addRow("IP do host", Mod::get()->getSavedValue<std::string>("ip", ""), "26.x.x.x ou 100.x.x.x");
+        m_ipIn = addRow("Host IP", Mod::get()->getSavedValue<std::string>("ip", ""), "26.x.x.x or 100.x.x.x");
         m_ipIn->setFilter("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-");
         m_ipIn->setMaxCharCount(64);
-        m_portIn = addRow("Porta", Mod::get()->getSavedValue<std::string>("port", "7777"), "7777");
+        m_portIn = addRow("Port", Mod::get()->getSavedValue<std::string>("port", "7777"), "7777");
         m_portIn->setCommonFilter(CommonFilter::Uint);
         m_portIn->setMaxCharCount(5);
-        m_passIn = addRow("Senha", "", "(se tiver)");
+        m_passIn = addRow("Password", "", "(if any)");
         m_passIn->setPasswordMode(true);
-        addNote("A fase do host abre como \"Collab <host>\" nas suas fases.", 62);
-        addAction("Entrar", [this] { onJoin(); });
+        addNote("The host's level opens as \"Collab <host>\" in your levels.", 62);
+        addAction("Join", [this] { onJoin(); });
         return true;
     }
 
@@ -133,18 +133,18 @@ class JoinPopup : public FormPopup {
         uint16_t port;
         auto ip = m_ipIn->getString();
         if (ip.empty() || !parsePort(m_portIn->getString(), port)) {
-            FLAlertLayer::create("Live Collab", "Preencha o IP e a porta do host.", "OK")->show();
+            FLAlertLayer::create("Live Collab", "Enter the host's IP and port.", "OK")->show();
             return;
         }
         if (Session::get().active()) {
-            FLAlertLayer::create("Live Collab", "Voce ja esta numa sala.", "OK")->show();
+            FLAlertLayer::create("Live Collab", "You are already in a room.", "OK")->show();
             return;
         }
         Mod::get()->setSavedValue("name", m_nameIn->getString());
         Mod::get()->setSavedValue("ip", ip);
         Mod::get()->setSavedValue("port", m_portIn->getString());
         Session::get().join(ip, port, m_nameIn->getString(), m_passIn->getString());
-        Notification::create("Conectando em " + ip + "...", NotificationIcon::Loading)->show();
+        Notification::create("Connecting to " + ip + "...", NotificationIcon::Loading)->show();
         onClose(nullptr);
     }
 
@@ -157,7 +157,7 @@ public:
     }
 };
 
-// Aba da sala: jogadores online (status e ping, atualiza sozinha), enderecos e sair
+// Room tab: online players (status and ping, refreshes itself), addresses and leave
 class RoomPopup : public FormPopup {
     CCNode* m_list = nullptr;
     bool m_host = false;
@@ -165,7 +165,7 @@ class RoomPopup : public FormPopup {
     bool init() {
         if (!Popup::init(340, 260)) return false;
         m_host = Session::get().role() == Session::Role::Host;
-        setTitle("Sala Collab");
+        setTitle("Collab Room");
 
         m_list = CCNode::create();
         m_list->setContentSize({300, 140});
@@ -173,13 +173,13 @@ class RoomPopup : public FormPopup {
         m_mainLayer->addChildAtPosition(m_list, Anchor::Top, {0, -40});
 
         if (m_host) {
-            std::string addr = "Passe para os amigos:  ";
+            std::string addr = "Share with friends:  ";
             auto ips = lc::Net::localIPv4s();
             for (size_t i = 0; i < ips.size() && i < 2; ++i) addr += ips[i] + ":" + std::to_string(Session::get().port()) + "   ";
             addNote(addr, 62);
         }
-        addAction(m_host ? "Encerrar sala" : "Sair da sala", [this] {
-            Session::get().leave(m_host ? "Sala encerrada" : "Voce saiu da sala");
+        addAction(m_host ? "Close room" : "Leave room", [this] {
+            Session::get().leave(m_host ? "Room closed" : "You left the room");
             onClose(nullptr);
         });
         refresh(0);
@@ -200,15 +200,15 @@ class RoomPopup : public FormPopup {
             m_list->addChild(l);
         };
         float y = 140;
-        addText("Jogador", "goldFont.fnt", 0.5f, 10, y, {255, 255, 255}, 0);
+        addText("Player", "goldFont.fnt", 0.5f, 10, y, {255, 255, 255}, 0);
         addText("Status", "goldFont.fnt", 0.5f, 190, y, {255, 255, 255}, 0.5f);
         addText("Ping", "goldFont.fnt", 0.5f, 290, y, {255, 255, 255}, 1);
         y -= 24;
         for (auto& [id, p] : s.players()) {
             std::string name = p.name;
             if (id == lc::SyncEngine::kHostId) name += " (host)";
-            if (id == s.myId()) name += " (voce)";
-            char const* state = p.state == 'T' ? "testando" : p.state == 'J' ? "jogando" : "editando";
+            if (id == s.myId()) name += " (you)";
+            char const* state = p.state == 'T' ? "testing" : p.state == 'J' ? "playing" : "editing";
             ccColor3B stateColor = p.state == 'E' ? ccColor3B{150, 255, 150} : ccColor3B{255, 210, 90};
             std::string ping = id == lc::SyncEngine::kHostId ? "host" : p.ping < 0 ? "--" : std::to_string(p.ping) + " ms";
             addText(name, "bigFont.fnt", 0.38f, 10, y, {255, 255, 255}, 0);
@@ -227,7 +227,7 @@ public:
     }
 };
 
-// Mesmo visual dos botoes da coluna direita do menu de pausa do editor (Settings, Export, Help...)
+// Same look as the right-column buttons of the editor pause menu (Settings, Export, Help...)
 CCMenuItemSpriteExtra* pauseStyleButton(CCObject* target, SEL_MenuHandler handler) {
     auto bg = CCScale9Sprite::create("GJ_button_05.png");
     bg->setContentSize({82, 26});
@@ -244,7 +244,7 @@ CCMenuItemSpriteExtra* pauseStyleButton(CCObject* target, SEL_MenuHandler handle
     return btn;
 }
 
-// Coluna direita do menu de pausa: pelo ID (node-ids) ou, sem ele, o menu mais a direita
+// Right column of the pause menu: by ID (node-ids) or, without it, the right-most menu
 CCMenu* findSettingsMenu(CCNode* layer) {
     if (auto m = typeinfo_cast<CCMenu*>(layer->getChildByID("settings-menu"))) return m;
     CCMenu* best = nullptr;
@@ -264,7 +264,7 @@ class $modify(CollabEditorUI, EditorUI) {
         return true;
     }
 
-    // desfazer/refazer mexem em objetos fora da selecao: confere tudo nos proximos frames
+    // undo/redo touch objects outside the selection: check everything over the next frames
     void undoLastAction(CCObject* sender) {
         EditorUI::undoLastAction(sender);
         Session::get().requestFullScan();
@@ -280,7 +280,7 @@ class $modify(CollabPauseLayer, EditorPauseLayer) {
         if (!EditorPauseLayer::init(editor)) return false;
         auto btn = pauseStyleButton(this, menu_selector(CollabPauseLayer::onCollab));
         if (auto menu = findSettingsMenu(this)) {
-            // logo abaixo do ultimo botao da coluna, com o mesmo espacamento
+            // right below the last button of the column, same spacing
             float lowest = 1e9f, x = 41;
             for (auto item : CCArrayExt<CCNode*>(menu->getChildren())) {
                 if (item->getPositionY() < lowest) { lowest = item->getPositionY(); x = item->getPositionX(); }
@@ -302,18 +302,18 @@ class $modify(CollabPauseLayer, EditorPauseLayer) {
         else HostPopup::create(m_editorLayer)->show();
     }
 
-    // Save and Play: a sala continua; o jogador joga a versao salva neste momento
+    // Save and Play: the room stays open; the player plays the version saved right now
     void onSaveAndPlay(CCObject* sender) {
         Session::get().prepareForPlay();
         EditorPauseLayer::onSaveAndPlay(sender);
     }
 };
 
-// Sem foco o GD pausa o jogo inteiro (e a sala junto: o host para de responder e todos travam).
-// Numa sala, continua rodando em segundo plano.
+// Unfocused, GD pauses the whole game (and the room with it: the host stops answering and everyone freezes).
+// In a room, keep running in the background.
 class $modify(CollabAppDelegate, AppDelegate) {
     void applicationDidEnterBackground() {
-        // (o teste automatico abre dois GDs na mesma tela: nenhum dos dois pode pausar)
+        // (the automated test opens two GDs on the same screen: neither may pause)
         if (Session::get().active() || Loader::get()->getLaunchArgument("livecollab-test")) return;
         AppDelegate::applicationDidEnterBackground();
     }
@@ -323,7 +323,7 @@ class $modify(CollabCreatorLayer, CreatorLayer) {
     bool init() {
         if (!CreatorLayer::init()) return false;
 
-        // botao redondo no estilo do GD, com o nome embaixo
+        // round GD-style button with the name below
         auto icon = CCSprite::createWithSpriteFrameName("accountBtn_friends_001.png");
         icon->setScale(36.f / std::max(1.f, icon->getContentSize().height));
         auto label = CCLabelBMFont::create("Collab", "goldFont.fnt");
@@ -338,7 +338,7 @@ class $modify(CollabCreatorLayer, CreatorLayer) {
         btn->setID("collab-button"_spr);
 
         if (auto menu = typeinfo_cast<CCMenu*>(getChildByID("bottom-left-menu"))) {
-            menu->addChild(btn); // node-ids: junto com botoes de outros mods
+            menu->addChild(btn); // node-ids: alongside other mods' buttons
             menu->updateLayout();
         } else {
             auto own = CCMenu::create();

@@ -7,5 +7,6 @@
     "name": "Live Collab",
     "version": "v1.2.0",
     "developer": "LiveCollab",
-    "description": "Edite a mesma fase com ate 5 amigos em tempo real."
+    "description": "Build the same level with up to 5 friends in real time.",
+    "repository": "https://github.com/adrianonjunior/gd-live-collab"
 }

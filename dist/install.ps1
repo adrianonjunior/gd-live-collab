@@ -1,4 +1,4 @@
-# Instala o Live Collab no Geometry Dash (Steam). Chamado pelo Instalar.bat.
+# Installs Live Collab into Geometry Dash (Steam). Called by Install.bat.
 $ErrorActionPreference = "Stop"
 $mod = Join-Path $PSScriptRoot "livecollab.editor.geode"
 
@@ -19,19 +19,19 @@ function Find-GD {
 
 try {
     $gd = Find-GD
-    if (-not $gd) { throw "Nao achei o Geometry Dash da Steam neste PC." }
+    if (-not $gd) { throw "Could not find the Steam copy of Geometry Dash on this PC." }
     if (-not (Test-Path (Join-Path $gd "Geode.dll"))) {
-        Write-Host "O Geode nao esta instalado. Instale em https://geode-sdk.org e rode este instalador de novo." -ForegroundColor Yellow
+        Write-Host "Geode is not installed. Install it from https://geode-sdk.org and run this installer again." -ForegroundColor Yellow
         Start-Process "https://geode-sdk.org"
         exit 1
     }
-    if (Get-Process GeometryDash -ErrorAction SilentlyContinue) { throw "Feche o Geometry Dash antes de instalar." }
+    if (Get-Process GeometryDash -ErrorAction SilentlyContinue) { throw "Close Geometry Dash before installing." }
     $mods = Join-Path $gd "geode\mods"
     New-Item -ItemType Directory -Force $mods | Out-Null
     Copy-Item $mod $mods -Force
-    Write-Host "Live Collab instalado em: $mods" -ForegroundColor Green
-    Write-Host "Abra o GD: botao 'Collab' no editor (hospedar) e na tela Criar (entrar)."
+    Write-Host "Live Collab installed to: $mods" -ForegroundColor Green
+    Write-Host "Open GD: Pause > Collab in the editor (host) and Create > Collab (join)."
 } catch {
-    Write-Host "Erro: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }

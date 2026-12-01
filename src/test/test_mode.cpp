@@ -1,7 +1,7 @@
-// Teste ponta a ponta dentro do jogo. So entra no build com -DLIVECOLLAB_TEST=ON.
-// Abra dois GDs:  --geode:livecollab-test=host   e   --geode:livecollab-test=client
-// Cada um abre o editor, conecta, um bot edita por 20s ao mesmo tempo que o outro,
-// e no fim cada GD grava a fase em %TEMP%\livecollab-<papel>.txt para comparar.
+// End-to-end test inside the game. Only built with -DLIVECOLLAB_TEST=ON.
+// Open two GDs:  --geode:livecollab-test=host   and   --geode:livecollab-test=client
+// Each opens the editor and connects, a bot edits for 20s at the same time as the other,
+// and at the end each GD writes the level to %TEMP%\livecollab-<role>.txt for comparison.
 #include <Geode/Geode.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 
@@ -22,47 +22,53 @@ public:
     std::string role;
     float t = 0, botStart = -1, nextAction = 0, playUntil = 0, savePlayUntil = 0;
     int plays = 0, savePlays = 0, quitLogged = 0;
-    bool quitting = false, editClicked = false;
+    bool quitting = false, editClicked = false, panLogged = false, panAfterLeaveLogged = false;
     bool started = false, dumped = false;
     std::mt19937 rng{std::random_device{}()};
 
     void update(float dt) override {
         auto& s = lc::Session::get();
-        if (int(t / 5.f) != int((t + dt) / 5.f)) log::info("TESTE {} t={:.0f} bot={:.0f} {}", role, t, botStart, s.debugInfo());
+        if (int(t / 5.f) != int((t + dt) / 5.f)) log::info("TEST {} t={:.0f} bot={:.0f} {}", role, t, botStart, s.debugInfo());
         t += dt;
-        // sempre pela cena na tela (nunca um ponteiro guardado do GD)
+        // always through the scene on screen (never a stored GD pointer)
         auto scene = CCDirector::get()->getRunningScene();
         auto editor = scene ? scene->getChildByType<LevelEditorLayer>(0) : nullptr;
         auto playLayer = scene ? scene->getChildByType<PlayLayer>(0) : nullptr;
 
         if (!started) {
             started = true;
+            if (role == "editpath") { // same path as a player: level screen -> Edit
+                auto level = GameLevelManager::get()->createNewLevel();
+                level->m_levelName = "LC test editpath";
+                CCDirector::get()->replaceScene(EditLevelLayer::scene(level));
+                return;
+            }
             if (role == "host" || role == "dump") {
                 auto level = GameLevelManager::get()->createNewLevel();
                 level->m_levelName = "LC test host";
                 CCDirector::get()->replaceScene(LevelEditorLayer::scene(level, false));
             } else {
-                // --geode:livecollab-ip=<ip do host> para testar entre dois PCs
+                // --geode:livecollab-ip=<host ip> to test across two PCs
                 auto ip = Loader::get()->getLaunchArgument("livecollab-ip").value_or("127.0.0.1");
                 s.join(ip, kPort, "Bot", "");
             }
             return;
         }
-        // Save and Play em andamento: joga alguns segundos e volta ao editor
+        // Save and Play in progress: play a few seconds and go back to the editor
         if (playLayer) {
             if (t >= savePlayUntil && !quitting) {
                 quitting = true;
-                log::info("TESTE {}: saindo do Save and Play", role);
+                log::info("TEST {}: leaving Save and Play", role);
                 playLayer->onQuit();
             }
             return;
         }
         quitting = false;
-        // tela da fase (depois de sair do Save and Play): clica em Editar, como o jogador faria
+        // level screen (after leaving Save and Play): click Edit, like a player would
         if (auto edit = scene ? scene->getChildByType<EditLevelLayer>(0) : nullptr) {
-            if (!editClicked) {
+            if (!editClicked && (role != "editpath" || t > 3.f)) {
                 editClicked = true;
-                log::info("TESTE {}: tela da fase, clicando em Editar", role);
+                log::info("TEST {}: level screen, clicking Edit", role);
                 edit->onEdit(nullptr);
             }
             return;
@@ -72,17 +78,17 @@ public:
             ++quitLogged;
             std::string kids;
             for (auto ch : CCArrayExt<CCNode*>(scene->getChildren())) kids += std::string(typeid(*ch).name()) + " ";
-            log::info("TESTE {}: cena {} filhos: {}", role, typeid(*scene).name(), kids);
+            log::info("TEST {}: scene {} children: {}", role, typeid(*scene).name(), kids);
         }
         if (!editor || !editor->m_editorUI) return;
-        if (role == "dump") {
-            if (!dumped && t > 3.f) { dumped = true; dumpUI(editor); }
+        if (role == "dump" || role == "editpath") {
+            if (!dumped && (role == "editpath" || t > 3.f)) { dumped = true; dumpUI(editor); }
             return;
         }
         if (role == "host" && !s.active() && botStart < 0) {
             std::string err;
-            if (!s.host(editor, kPort, "Host", "", err)) log::error("TESTE: host falhou: {}", err);
-            // tempo para o cliente entrar (--geode:livecollab-wait=<s>, padrao 10; "join" = quando alguem entrar)
+            if (!s.host(editor, kPort, "Host", "", err)) log::error("TEST: host failed: {}", err);
+            // time for the client to join (--geode:livecollab-wait=<s>, default 10; "join" = when someone joins)
             auto wait = Loader::get()->getLaunchArgument("livecollab-wait").value_or("10");
             botStart = wait == "join" ? 1e9f : t + std::stof(wait);
         }
@@ -93,7 +99,7 @@ public:
         bool playing = editor->m_playbackMode != PlaybackMode::Not;
         if (playing && (t >= playUntil || t >= botStart + kBotSeconds)) {
             editor->m_editorUI->onStopPlaytest(nullptr);
-            log::info("TESTE {}: parou o playtest ({} jogadas)", role, plays);
+            log::info("TEST {}: stopped playtest ({} runs)", role, plays);
             return;
         }
         if (t < botStart + kBotSeconds) {
@@ -101,25 +107,25 @@ public:
             if (t >= nextAction) {
                 int r = rng() % 1000;
                 if (r < 20) {
-                    // joga um pouco no editor enquanto o outro continua editando
+                    // play a bit in the editor while the other keeps editing
                     editor->m_editorUI->deselectAll();
                     editor->m_editorUI->onPlaytest(nullptr);
                     playUntil = t + 1.5f + (rng() % 20) / 10.f;
                     ++plays;
-                    log::info("TESTE {}: comecou o playtest", role);
+                    log::info("TEST {}: started playtest", role);
                 } else if (r < 45) {
                     changeSettings(editor);
                 } else if (savePlays == 0 && t > botStart + (role == "host" ? 5.f : 9.f)) {
-                    // Save and Play de verdade: sai do editor, joga a versao salva e volta
+                    // real Save and Play: leave the editor, play the saved version and come back
                     ++savePlays;
                     savePlayUntil = t + 4.f;
                     editor->m_editorUI->deselectAll();
                     editor->m_editorUI->onPause(nullptr);
                     if (auto pause = findPause(editor)) {
-                        log::info("TESTE {}: Save and Play ({}x)", role, savePlays);
+                        log::info("TEST {}: Save and Play ({}x)", role, savePlays);
                         pause->onSaveAndPlay(nullptr);
                     } else {
-                        log::error("TESTE {}: menu de pausa nao encontrado", role);
+                        log::error("TEST {}: pause menu not found", role);
                     }
                 } else {
                     botAction(editor);
@@ -128,6 +134,17 @@ public:
             }
             return;
         }
+        // Sweep the camera across the whole level: GD only "activates" (draws) objects when they come on screen
+        float after = t - (botStart + kBotSeconds);
+        auto pan = [&](float phase) {
+            float x = 60.f * phase * 40.f; // ~2400 units per second
+            editor->m_objectLayer->setPosition({-std::fmod(x, 3600.f) * editor->m_objectLayer->getScale(), 0.f});
+        };
+        if (after > 2.f && after < 12.f) { if (!panLogged) { panLogged = true; log::info("TEST {}: sweeping the camera", role); } pan(after); }
+        // host closes the room first (like the host's Save and Exit): the client is disconnected mid-edit
+        if (after > (role == "host" ? 12.f : 17.f) && s.active()) s.leave("test: leaving the room");
+        if (after > 18.f && after < 28.f) pan(after);
+        if (after > 28.f && !panAfterLeaveLogged) { panAfterLeaveLogged = true; log::info("TEST {}: swept the camera after leaving the room without a crash", role); }
         if (!dumped && t > botStart + kBotSeconds + 15.f) {
             dumped = true;
             editor->m_editorUI->deselectAll();
@@ -141,20 +158,20 @@ public:
         return editor->getChildByType<EditorPauseLayer>(0);
     }
 
-    // modo, velocidade, mini e cor do fundo: tem que chegar igual no outro jogador
+    // mode, speed, mini and background color: must arrive identical on the other player
     void changeSettings(LevelEditorLayer* editor) {
         auto lso = editor->m_levelSettings;
         lso->m_startMode = int(rng() % 7);
         lso->m_startSpeed = static_cast<Speed>(rng() % 4);
         lso->m_startMini = rng() % 2;
-        editor->m_level->m_songID = 0; // musica oficial aleatoria
+        editor->m_level->m_songID = 0; // random official song
         editor->m_level->m_audioTrack = int(rng() % 20);
-        // cor do fundo como a tela de cores do GD faz: na cor "de" do canal, nas configuracoes da fase
+        // background color the way GD's color screen does it: the channel's "from" color, in the level settings
         if (auto bg = lso->m_effectManager ? lso->m_effectManager->getColorAction(1000) : nullptr) {
             bg->m_fromColor = ccColor3B{GLubyte(rng() % 256), GLubyte(rng() % 256), GLubyte(rng() % 256)};
             editor->levelSettingsUpdated();
         }
-        log::info("TESTE {}: mudou configuracoes (modo {}, mini {})", role, lso->m_startMode, lso->m_startMini);
+        log::info("TEST {}: changed settings (mode {}, mini {})", role, lso->m_startMode, lso->m_startMini);
     }
 
     void botAction(LevelEditorLayer* editor) {
@@ -189,7 +206,7 @@ public:
         }
     }
 
-    // Arvore de nos (para posicionar botoes no estilo do GD)
+    // Node tree (to place buttons in GD's style)
     static std::string frameName(CCSprite* spr) {
         auto cache = CCSpriteFrameCache::sharedSpriteFrameCache();
         for (auto [key, fr] : CCDictionaryExt<std::string, CCSpriteFrame*>(cache->m_pSpriteFrames)) {
@@ -220,7 +237,7 @@ public:
         dumpNode(f, EditorPauseLayer::create(editor), 0);
         f << "== CreatorLayer\n";
         dumpNode(f, CreatorLayer::create(), 0);
-        log::info("TESTE: dump de UI gravado");
+        log::info("TEST: UI dump written");
     }
 
     void dump(LevelEditorLayer* editor) {
@@ -231,7 +248,7 @@ public:
         auto path = std::string(std::getenv("TEMP")) + "\\livecollab-" + role + ".txt";
         std::ofstream f(path);
         for (auto& l : lines) f << l << "\n";
-        log::info("TESTE: {} objetos gravados em {}", lines.size(), path);
+        log::info("TEST: {} objects written to {}", lines.size(), path);
     }
 };
 
@@ -246,7 +263,7 @@ class $modify(MenuLayer) {
             g_driver = new TestDriver();
             g_driver->role = *role;
             CCDirector::get()->getScheduler()->scheduleUpdateForTarget(g_driver, 0, false);
-            log::info("TESTE: modo {}", *role);
+            log::info("TEST: mode {}", *role);
         }
         return true;
     }

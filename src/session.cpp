@@ -16,9 +16,9 @@ using namespace geode::prelude;
 using namespace lc;
 
 namespace {
-constexpr size_t kApplyBudget = 600;     // ops remotas aplicadas por frame
-constexpr size_t kRoundRobin = 150;      // objetos conferidos por frame (rede de seguranca)
-constexpr size_t kFullScanBudget = 3000; // por frame apos undo/redo
+constexpr size_t kApplyBudget = 600;     // remote ops applied per frame
+constexpr size_t kRoundRobin = 150;      // objects checked per frame (safety net)
+constexpr size_t kFullScanBudget = 3000; // per frame after undo/redo
 constexpr float kHashInterval = 2.f;
 constexpr float kPingInterval = 2.f;
 constexpr float kSettingsInterval = 0.5f;
@@ -37,13 +37,13 @@ int64_t nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// PlayLayer da cena que esta na tela (nunca um ponteiro guardado que pode ter sido destruido)
+// PlayLayer of the scene on screen (never a stored pointer that may have been destroyed)
 PlayLayer* runningPlayLayer() {
     auto scene = CCDirector::get()->getRunningScene();
     return scene ? scene->getChildByType<PlayLayer>(0) : nullptr;
 }
 
-// Chaves do header que mudam sozinhas ou sao preferencia de tela (nao sao da fase em si)
+// Header keys that change on their own or are view preferences (not part of the level itself)
 bool volatileHeaderKey(std::string_view key) {
     return key == "kS39" || key == "kA47" || key == "kA50";
 }
@@ -71,7 +71,7 @@ Session& Session::get() {
     return *s;
 }
 
-// ---------------------------------------------------------------- ciclo de vida
+// ---------------------------------------------------------------- lifecycle
 
 void Session::start(Role role) {
     m_role = role;
@@ -81,8 +81,8 @@ void Session::start(Role role) {
 }
 
 bool Session::host(LevelEditorLayer* editor, uint16_t port, std::string name, std::string password, std::string& err) {
-    if (!editor || !editor->m_editorUI) { err = "Abra uma fase no editor para hospedar."; return false; }
-    if (active()) { err = "Voce ja esta numa sala."; return false; }
+    if (!editor || !editor->m_editorUI) { err = "Open a level in the editor to host."; return false; }
+    if (active()) { err = "You are already in a room."; return false; }
     auto net = std::make_unique<Net>();
     if (!net->startHost(port, err)) return false;
 
@@ -110,7 +110,7 @@ void Session::join(std::string address, uint16_t port, std::string name, std::st
 
 void Session::leave(std::string const& reason) {
     if (!active()) return;
-    log::info("Live Collab: saiu da sala ({})", reason.empty() ? "sem aviso" : reason);
+    log::info("Live Collab: left the room ({})", reason.empty() ? "silent" : reason);
     CCDirector::get()->getScheduler()->unscheduleUpdateForTarget(this);
     if (m_net) m_net->stop();
     m_net.reset();
@@ -142,7 +142,7 @@ void Session::detachEditor() {
 }
 
 void Session::detachVisuals() {
-    // Ref mantem os nos vivos mesmo se o editor ja foi destruido: remover e sempre seguro
+    // Ref keeps the nodes alive even if the editor is already gone: removing is always safe
     for (auto& [id, c] : m_cursors) c.label->removeFromParent();
     m_cursors.clear();
     for (auto& [id, g] : m_ghosts) g.node->removeFromParent();
@@ -159,15 +159,19 @@ void Session::removePlayerVisuals(uint32_t id) {
 std::string Session::debugInfo() const {
     int ghostsSeen = 0;
     for (auto& [id, g] : m_ghosts) ghostsSeen += g.age < 0.4f;
-    return fmt::format("role={} editor={} away={} objs={} tracked={} canon={} queued={} players={} fantasmas={}",
-                       int(m_role), m_editor ? "sim" : "nao", m_away, m_editor ? m_editor->m_objects->count() : 0,
+    auto gm = GameManager::get();
+    auto scene = CCDirector::get()->getRunningScene();
+    auto onScreen = scene ? scene->getChildByType<LevelEditorLayer>(0) : nullptr;
+    return fmt::format("gm.gameLayer={} gm.editor={} onScreen={} | role={} editor={} away={} objs={} tracked={} canon={} queued={} players={} ghosts={}",
+                       (void*)gm->m_gameLayer, (void*)gm->m_levelEditorLayer, (void*)onScreen,
+                       int(m_role), m_editor ? "yes" : "no", m_away, m_editor ? m_editor->m_objects->count() : 0,
                        m_byId.size(), m_engine ? m_engine->objectCount() : 0, m_engine ? m_engine->queued() : 0,
                        m_players.size(), ghostsSeen);
 }
 
 void Session::prepareForPlay() {
     if (!m_editor) return;
-    flushLocal(); // o que acabou de ser editado sai antes do editor fechar
+    flushLocal(); // whatever was just edited goes out before the editor closes
     m_playRequested = true;
     m_awayLevel = m_editor->m_level;
     m_returnTries = 0;
@@ -180,28 +184,28 @@ void Session::update(float dt) {
     if (!active()) return;
     if (m_role == Role::Client && !m_welcomed && (m_joinTimer += dt) > 15.f) {
         leave();
-        FLAlertLayer::create("Live Collab", "O host nao respondeu.\nPeca para ele abrir o GD de novo (ou atualizar o mod) e tente outra vez.", "OK")->show();
+        FLAlertLayer::create("Live Collab", "The host did not answer.\nAsk them to reopen GD (or update the mod) and try again.", "OK")->show();
         return;
     }
 
-    // Saiu do editor (a cena foi destruida e o pai do editor virou null)
+    // Left the editor (the scene was destroyed and the editor lost its parent)
     if (m_editor && !m_editor->getParent()) {
         if (m_playRequested) {
             detachEditor();
             m_playRequested = false;
             m_away = true;
             m_awayTimer = 0;
-            log::info("Live Collab: jogando a fase salva; a sala continua");
+            log::info("Live Collab: playing the saved level; the room stays open");
         } else {
-            leave(m_role == Role::Host ? "Sala encerrada (voce saiu do editor)" : "Voce saiu da sala");
+            leave(m_role == Role::Host ? "Room closed (you left the editor)" : "You left the room");
             return;
         }
     }
-    // Editor (novo) apareceu e ja esta na tela: primeira vez do cliente ou volta do Save and Play
+    // A (new) editor showed up and is on screen: first time for a client, or back from Save and Play
     if (!m_editor) {
         auto fresh = m_newEditor.lock();
         bool ready = fresh && fresh->m_editorUI && fresh->getParent() && fresh->isRunning() &&
-                     (!m_roomLevel || fresh->m_level == m_roomLevel.data()); // nunca outra fase do jogador
+                     (!m_roomLevel || fresh->m_level == m_roomLevel.data()); // never another level of the player
         if (ready && (m_away || m_levelOpened)) {
             attach(fresh, m_away);
             m_away = false;
@@ -216,31 +220,31 @@ void Session::update(float dt) {
             m_returnTries = 0;
             sendGhost(pl->m_player1, dt);
         } else if (settled && !scene->getChildByType<LevelEditorLayer>(0) && m_awayLevel && m_returnTries < 3) {
-            // Saiu da fase: o GD leva para o menu ou para a tela da fase. Na sala, a volta e para o
-            // editor (espera o GD terminar a troca de cena dele, senao ela sobrescreve a nossa).
+            // Left the level: GD goes to the menu or the level screen. In a room we go back to the
+            // editor (wait for GD to finish its own scene change, or it overrides ours).
             if ((m_awayTimer += dt) > 0.3f) {
                 m_awayTimer = 0;
                 ++m_returnTries;
-                log::info("Live Collab: voltando para o editor da sala");
+                log::info("Live Collab: returning to the room editor");
                 CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, LevelEditorLayer::scene(m_awayLevel, false)));
             }
         } else if (settled && (m_awayTimer += dt) > 8.f) {
-            leave(m_role == Role::Host ? "Sala encerrada (voce saiu da fase)" : "Voce saiu da sala");
+            leave(m_role == Role::Host ? "Room closed (you left the level)" : "You left the room");
             return;
         }
     }
     updateMyState();
 
     if (m_editor) {
-        // playtest: fisica mexe nos objetos -> nao escaneia e segura as edicoes remotas ate parar
+        // playtest: physics moves objects -> do not scan, and hold remote edits until it stops
         if (m_editor->m_playbackMode != PlaybackMode::Not) m_settle = 3;
         else if (m_settle > 0) --m_settle;
 
         auto reloading = [&] { return m_reloadUntilReset && m_engine->resets() < m_reloadUntilReset; };
         if (m_settle == 0) {
             if (!reloading() && !m_engine->idle()) {
-                // registra antes o que foi criado/apagado aqui: aplicar uma edicao remota num objeto
-                // que o GD ja removeu (e ainda nao percebemos) remove duas vezes e derruba o jogo
+                // record local creates/deletes first: applying a remote edit to an object GD already
+                // removed (and we have not noticed yet) removes it twice and crashes the game
                 std::vector<Op> ops;
                 diffPointers(ops);
                 m_lastCount = m_editor->m_objects->count();
@@ -257,7 +261,7 @@ void Session::update(float dt) {
     }
 
     if (m_role == Role::Client && m_engine->takeResyncRequest()) {
-        log::warn("Live Collab: estado divergiu, pedindo resync ao host");
+        log::warn("Live Collab: state diverged, asking the host for a resync");
         m_net->send(Net::kHostPeer, msg::Resync, "");
     }
     if (m_role == Role::Host && !m_clientToPeer.empty()) {
@@ -268,7 +272,7 @@ void Session::update(float dt) {
         if ((m_pingTimer += dt) >= kPingInterval) {
             m_pingTimer = 0;
             sendEngine(0, msg::Ping, std::to_string(nowMs()));
-            broadcastPeers(); // leva os pings da rodada anterior
+            broadcastPeers(); // carries the pings from the previous round
         }
     }
 }
@@ -282,7 +286,7 @@ void Session::updateMyState() {
     else broadcastPeers();
 }
 
-// ---------------------------------------------------------------- rede
+// ---------------------------------------------------------------- network
 
 void Session::sendEngine(uint32_t to, char type, std::string const& payload) {
     if (!m_net) return;
@@ -297,7 +301,7 @@ void Session::sendEngine(uint32_t to, char type, std::string const& payload) {
 void Session::pollNet() {
     if (!m_net) return;
     for (auto& ev : m_net->poll()) {
-        if (!active()) return; // leave() durante o loop
+        if (!active()) return; // leave() during the loop
         if (m_role == Role::Host) onHostMessage(ev.peer, ev);
         else onClientMessage(ev);
     }
@@ -305,11 +309,11 @@ void Session::pollNet() {
 
 void Session::onHostMessage(int peer, NetEvent const& ev) {
     auto known = m_peerToClient.find(peer);
-    if (ev.kind == NetEvent::Connected) return; // espera o Hello
+    if (ev.kind == NetEvent::Connected) return; // wait for the Hello
     if (ev.kind == NetEvent::Closed) {
         if (known == m_peerToClient.end()) return;
         uint32_t id = known->second;
-        notify(m_players[id].name + " saiu");
+        notify(m_players[id].name + " left");
         m_players.erase(id);
         m_clientToPeer.erase(id);
         m_peerToClient.erase(known);
@@ -326,10 +330,10 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
     if (known == m_peerToClient.end()) {
         auto parts = split(ev.data, '\n');
         uint32_t proto = 0;
-        if (ev.type != msg::Hello || parts.size() != 3 || !parseNum(parts[0], proto)) return reject("Conexao invalida");
-        if (proto != kProtoVersion) return reject("Versao do Live Collab diferente da do host. Todos precisam da mesma versao.");
-        if (parts[2] != m_password) return reject("Senha incorreta");
-        if (m_players.size() >= kMaxPlayers) return reject("Sala cheia (maximo 5 jogadores)");
+        if (ev.type != msg::Hello || parts.size() != 3 || !parseNum(parts[0], proto)) return reject("Invalid connection");
+        if (proto != kProtoVersion) return reject("Your Live Collab version differs from the host's. Everyone needs the same version.");
+        if (parts[2] != m_password) return reject("Wrong password");
+        if (m_players.size() >= kMaxPlayers) return reject("Room is full (max 5 players)");
 
         uint32_t id = m_nextClient++;
         m_peerToClient[peer] = id;
@@ -338,8 +342,8 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
         m_net->send(peer, msg::Welcome, std::to_string(id));
         broadcastPeers();
         sendSnapshot(id);
-        log::info("Live Collab: {} entrou (id {}), snapshot com {} objetos", m_players[id].name, id, m_engine->objectCount());
-        notify(m_players[id].name + " entrou", NotificationIcon::Success);
+        log::info("Live Collab: {} joined (id {}), snapshot with {} objects", m_players[id].name, id, m_engine->objectCount());
+        notify(m_players[id].name + " joined", NotificationIcon::Success);
         return;
     }
 
@@ -348,8 +352,8 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
     case msg::Ops: {
         std::vector<Op> ops;
         if (!decodeOps(ev.data, ops)) {
-            log::warn("Live Collab: dados invalidos de {}, desconectando", m_players[id].name);
-            return reject("Dados invalidos");
+            log::warn("Live Collab: invalid data from {}, disconnecting", m_players[id].name);
+            return reject("Invalid data");
         }
         m_engine->clientOps(id, std::move(ops));
         break;
@@ -401,7 +405,7 @@ void Session::onClientMessage(NetEvent const& ev) {
             leave();
             FLAlertLayer::create("Live Collab", why, "OK")->show();
         } else {
-            leave("Desconectado do host: " + ev.data);
+            leave("Disconnected from host: " + ev.data);
         }
         return;
     case NetEvent::Message: break;
@@ -416,13 +420,13 @@ void Session::onClientMessage(NetEvent const& ev) {
     }
     case msg::Welcome: {
         uint32_t id;
-        if (!parseNum(ev.data, id) || id < 2) return leave("Resposta invalida do host");
+        if (!parseNum(ev.data, id) || id < 2) return leave("Invalid reply from host");
         m_welcomed = true;
         m_engine->startClient(id);
         return;
     }
     case msg::Peers: {
-        // "id estado ping nome"
+        // "id state ping name"
         m_players.clear();
         for (auto line : split(ev.data, '\n')) {
             auto f = split(line, ' ');
@@ -447,8 +451,8 @@ void Session::onClientMessage(NetEvent const& ev) {
     }
     case msg::Snapshot: {
         std::vector<Op> ops;
-        if (!decodeOps(ev.data, ops)) return leave("Snapshot invalido");
-        log::info("Live Collab: snapshot recebido com {} itens", ops.size());
+        if (!decodeOps(ev.data, ops)) return leave("Invalid snapshot");
+        log::info("Live Collab: snapshot received with {} items", ops.size());
         if (!m_levelOpened) openReceivedLevel(ops);
         m_engine->hostSnapshot(std::move(ops));
         return;
@@ -459,7 +463,7 @@ void Session::onClientMessage(NetEvent const& ev) {
         std::vector<Op> ops;
         if (nl == std::string::npos || !parseNum(std::string_view(ev.data).substr(0, nl), origin) ||
             !decodeOps(std::string_view(ev.data).substr(nl + 1), ops))
-            return leave("Dados invalidos do host");
+            return leave("Invalid data from host");
         m_engine->hostOps(origin, std::move(ops));
         return;
     }
@@ -469,7 +473,7 @@ void Session::onClientMessage(NetEvent const& ev) {
         return;
     }
     case msg::Ping:
-        m_net->send(Net::kHostPeer, msg::Ping, ev.data); // eco: o host mede a ida e volta
+        m_net->send(Net::kHostPeer, msg::Ping, ev.data); // echo: the host measures the round trip
         return;
     case msg::Cursor: {
         auto p = split(ev.data, ' ');
@@ -494,7 +498,7 @@ void Session::broadcastPeers() {
 }
 
 void Session::sendSnapshot(uint32_t clientId) {
-    // tudo sai do canon: funciona ate com o host fora do editor (jogando)
+    // everything comes from the canon: works even with the host out of the editor (playing)
     sendEngine(clientId, msg::Snapshot, m_engine->snapshotOps());
 }
 
@@ -511,8 +515,8 @@ void Session::openReceivedLevel(std::vector<Op> const& snapshot) {
 
     auto hostName = m_players.contains(SyncEngine::kHostId) ? m_players[SyncEngine::kHostId].name : std::string("host");
     auto name = "Collab " + hostName;
-    // Reentrar na mesma sala reaproveita a copia dela (o snapshot substitui o conteudo) em vez de
-    // criar uma fase nova a cada conexao
+    // Rejoining the same room reuses its copy (the snapshot replaces the content) instead of
+    // creating a new level on every connection
     GJGameLevel* level = nullptr;
     for (auto lvl : CCArrayExt<GJGameLevel*>(LocalLevelManager::get()->m_localLevels))
         if (lvl->m_levelName == name) { level = lvl; break; }
@@ -531,7 +535,7 @@ void Session::openReceivedLevel(std::vector<Op> const& snapshot) {
         level->m_sfxIDs = std::string(song[2]);
     }
     m_roomLevel = level;
-    // so configuracoes/cores; os objetos chegam pelo snapshot com seus ids de rede
+    // settings/colors only; objects arrive through the snapshot with their network ids
     level->m_levelString = ZipUtils::compressString(header + ";", false, 0, 0);
     CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, LevelEditorLayer::scene(level, false)));
 }
@@ -547,15 +551,15 @@ void Session::attach(LevelEditorLayer* editor, bool reload) {
     m_dirty.clear();
     m_lastSettings = currentSettings();
     if (reload) {
-        // Voltou do Save and Play: a fase que o GD recarregou e a versao velha (salva antes de jogar).
-        // O motor apaga e refaz tudo a partir do estado atual da sala.
+        // Back from Save and Play: the level GD reloaded is the old version (saved before playing).
+        // The engine wipes it and rebuilds everything from the current room state.
         m_reloadUntilReset = m_engine->resets() + 1;
         if (m_role == Role::Host) m_engine->hostReload();
         else {
             m_engine->clientReload();
             m_net->send(Net::kHostPeer, msg::Resync, "");
         }
-        log::info("Live Collab: voltou ao editor, recarregando a fase da sala");
+        log::info("Live Collab: back in the editor, reloading the room level");
     } else if (m_role == Role::Host) {
         for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
             auto id = m_engine->newId();
@@ -566,14 +570,14 @@ void Session::attach(LevelEditorLayer* editor, bool reload) {
         if (validSettings(m_lastSettings)) m_engine->seed(kSettingsId, m_lastSettings);
     }
     m_lastCount = editor->m_objects->count();
-    log::info("Live Collab: editor conectado a sala ({} objetos)", m_lastCount);
+    log::info("Live Collab: editor attached to the room ({} objects)", m_lastCount);
 
     m_status = CCLabelBMFont::create("", "chatFont.fnt");
     m_status->setAnchorPoint({0.5f, 1.f});
     m_status->setScale(0.5f);
     m_status->setOpacity(200);
     auto win = CCDirector::get()->getWinSize();
-    m_status->setPosition({win.width / 2, win.height - 34}); // logo abaixo da barra de posicao
+    m_status->setPosition({win.width / 2, win.height - 34}); // right below the position bar
     editor->m_editorUI->addChild(m_status, 100);
     m_statusTimer = 1;
 }
@@ -601,7 +605,7 @@ void Session::untrack(GameObject* obj) {
     m_byObj.erase(it);
     m_prevSel.erase(obj);
     m_dirty.erase(obj);
-    m_byId.erase(id); // pode liberar o objeto: tem que ser o ultimo
+    m_byId.erase(id); // may free the object: must be last
 }
 
 bool Session::apply(Op const& op) {
@@ -613,7 +617,7 @@ bool Session::apply(Op const& op) {
     if (old) {
         if (op.kind != 'R' && m_byObj[old].str == op.data) return true;
         if (old->m_isSelected) m_editor->m_editorUI->deselectObject(old);
-        m_removedRemote.emplace_back(old); // segura o objeto ate tirar ele do historico de desfazer
+        m_removedRemote.emplace_back(old); // keep the object alive until it is purged from the undo history
         untrack(old);
         m_editor->removeObject(old, true);
         m_lastCount = m_editor->m_objects->count();
@@ -622,12 +626,12 @@ bool Session::apply(Op const& op) {
 
     auto created = m_editor->createObjectsFromString(op.data + ";", true, true);
     if (!created || created->count() == 0) {
-        log::error("Live Collab: o GD nao criou o objeto {}", op.data.substr(0, 80));
+        log::error("Live Collab: GD did not create object {}", op.data.substr(0, 80));
         return false;
     }
     auto obj = static_cast<GameObject*>(created->objectAtIndex(0));
     track(obj, op.id, serialize(obj));
-    for (unsigned i = 1; i < created->count(); ++i) // string com mais de um objeto: nao deveria acontecer
+    for (unsigned i = 1; i < created->count(); ++i) // string with more than one object: should not happen
         m_editor->removeObject(static_cast<GameObject*>(created->objectAtIndex(i)), true);
     m_lastCount = m_editor->m_objects->count();
     return true;
@@ -635,7 +639,7 @@ bool Session::apply(Op const& op) {
 
 void Session::clearAll() {
     m_editor->m_editorUI->deselectAll();
-    // copia rasa: CCArray::createWithArray copia cada objeto (e GameObject nao e copiavel -> crash)
+    // shallow copy: CCArray::createWithArray copies each object (and GameObject is not copyable -> crash)
     auto all = CCArray::create();
     all->addObjectsFromArray(m_editor->m_objects);
     for (auto obj : CCArrayExt<GameObject*>(all)) {
@@ -645,11 +649,11 @@ void Session::clearAll() {
     m_byObj.clear();
     m_byId.clear();
     m_lastCount = m_editor->m_objects->count();
-    m_clearUndo = true; // fase recarregada: nenhum desfazer antigo vale mais
+    m_clearUndo = true; // level reloaded: no old undo entry is valid anymore
 }
 
-// Desfazer/refazer de algo que outra pessoa apagou ou substituiu faria o GD remover um objeto
-// que ja saiu do editor (crash). Tira do historico so as entradas que apontam para esses objetos.
+// Undo/redo of something another player deleted or replaced would make GD remove an object
+// that already left the editor (crash). Drop only the history entries that point to those objects.
 void Session::purgeUndo() {
     if (m_removedRemote.empty() && !m_clearUndo) return;
     std::unordered_set<GameObject*> gone;
@@ -672,13 +676,13 @@ void Session::purgeUndo() {
     }
     m_removedRemote.clear();
     m_clearUndo = false;
-    m_editor->m_editorUI->updateButtons(); // botoes de desfazer/refazer refletem o historico novo
+    m_editor->m_editorUI->updateButtons(); // undo/redo buttons reflect the new history
 }
 
-// ---------------------------------------------------------------- configuracoes da fase
+// ---------------------------------------------------------------- level settings
 //
-// Modo, velocidade, mini, dual, plataforma, musica, cores, fundo/chao, guias... tudo que fica no
-// header da fase (LevelSettingsObject) + a musica (GJGameLevel). Vai como uma op 'S' na mesma fila.
+// Mode, speed, mini, dual, platformer, music, colors, background/ground, guidelines... everything in
+// the level header (LevelSettingsObject) + the song (GJGameLevel). Travels as an 'S' op in the same queue.
 
 std::string Session::currentSettings() {
     auto lvl = m_editor->m_level;
@@ -715,9 +719,9 @@ bool Session::applySettings(std::string const& data) {
         cur->m_guidelinesUpdated = true;
     }
 
-    // Cores: cada canal do kS38 ("chave_valor_..." separados por '|', chave 6 = canal). Ficam no
-    // effectManager das configuracoes da fase (o mesmo que a tela de cores do GD edita e que e salvo);
-    // levelSettingsUpdated() repassa para o que aparece no editor.
+    // Colors: each kS38 channel ("key_value_..." separated by '|', key 6 = channel). They live in the
+    // level settings' effectManager (the one GD's color screen edits and that gets saved);
+    // levelSettingsUpdated() pushes them to what the editor shows.
     if (cur->m_effectManager) {
         for (auto seg : split(headerValue(header, "kS38"), '|')) {
             auto kv = split(seg, '_');
@@ -739,9 +743,9 @@ bool Session::applySettings(std::string const& data) {
     lvl->m_songIDs = std::string(parts[2]);
     lvl->m_sfxIDs = std::string(parts[3]);
 
-    m_editor->levelSettingsUpdated(); // o editor refaz fundo, chao, modo inicial etc.
+    m_editor->levelSettingsUpdated(); // the editor rebuilds background, ground, start mode etc.
     m_editor->updateLevelColors();
-    m_lastSettings = currentSettings(); // serializacao local do que chegou: nao reenvia como edicao minha
+    m_lastSettings = currentSettings(); // local serialization of what arrived: do not resend it as my own edit
     return true;
 }
 
@@ -752,14 +756,14 @@ void Session::checkSettings(std::vector<Op>& ops) {
     if (validSettings(s)) ops.push_back({'S', kSettingsId, std::move(s)});
 }
 
-// ---------------------------------------------------------------- deteccao de edicoes locais
+// ---------------------------------------------------------------- local edit detection
 //
-// Nenhum hook por ferramenta do editor: compara o estado do jogo com o ultimo estado conhecido.
-//  - contagem mudou        -> diff de ponteiros (criou/apagou/colou/desfez)
-//  - selecao mexeu         -> fingerprint barato (posicao/rotacao/escala) a cada frame
-//  - saiu da selecao       -> confere a string (pega edicoes feitas em popups)
-//  - round-robin           -> confere alguns objetos por frame: pega qualquer caminho esquecido
-//  - configuracoes         -> compara o header da fase 2x por segundo
+// No per-tool editor hooks: compare the game state with the last known state.
+//  - count changed         -> pointer diff (created/deleted/pasted/undone)
+//  - selection moved       -> cheap fingerprint (position/rotation/scale) every frame
+//  - left the selection    -> compare the string (catches edits made in popups)
+//  - round-robin           -> check a few objects per frame: catches any forgotten path
+//  - settings              -> compare the level header twice per second
 
 void Session::scanLocal(float dt) {
     std::vector<Op> ops;
@@ -778,13 +782,13 @@ void Session::scanLocal(float dt) {
         auto it = m_byObj.find(o);
         if (it != m_byObj.end() && fingerprint(o) != it->second.fp) m_dirty.insert(o);
     }
-    if ((m_selTimer += dt) >= 0.25f) { // popups de edicao nao mudam fingerprint
+    if ((m_selTimer += dt) >= 0.25f) { // edit popups do not change the fingerprint
         m_selTimer = 0;
         if (sel.size() <= 300) m_dirty.insert(sel.begin(), sel.end());
     }
     m_prevSel = std::move(sel);
 
-    // ocioso: envia na hora; arrastando: no maximo 20x/s (4x/s para selecoes enormes)
+    // idle: send right away; dragging: at most 20x/s (4x/s for huge selections)
     m_flushTimer += dt;
     if (!m_dirty.empty() && m_flushTimer >= (m_dirty.size() > 300 ? 0.25f : 0.05f)) {
         m_flushTimer = 0;
@@ -816,9 +820,9 @@ void Session::scanLocal(float dt) {
     m_engine->localOps(std::move(ops));
 }
 
-// Tudo de uma vez (antes de sair do editor para jogar)
+// Everything at once (before leaving the editor to play)
 void Session::flushLocal() {
-    if (m_reloadUntilReset || !m_engine->idle()) return; // fase sendo refeita: nada local a enviar
+    if (m_reloadUntilReset || !m_engine->idle()) return; // level being rebuilt: nothing local to send
     std::vector<Op> ops;
     diffPointers(ops);
     for (auto& [obj, tr] : m_byObj) check(obj, tr, ops);
@@ -835,7 +839,7 @@ void Session::diffPointers(std::vector<Op>& ops) {
         auto id = m_engine->newId();
         auto str = serialize(o);
         if (validObjectString(str)) ops.push_back({'A', id, str});
-        else log::warn("Live Collab: objeto nao sincronizavel ignorado: {}", str.substr(0, 80));
+        else log::warn("Live Collab: ignored unsyncable object: {}", str.substr(0, 80));
         track(o, id, std::move(str));
     }
     std::vector<GameObject*> gone;
@@ -854,7 +858,7 @@ void Session::check(GameObject* obj, Tracked& tr, std::vector<Op>& ops) {
     if (validObjectString(s)) ops.push_back({'M', tr.id, std::move(s)});
 }
 
-// ---------------------------------------------------------------- presenca
+// ---------------------------------------------------------------- presence
 
 void Session::setCursor(uint32_t id, float x, float y) {
     if (!m_editor || id == myId()) return;
@@ -874,7 +878,7 @@ void Session::setCursor(uint32_t id, float x, float y) {
 void Session::updateCursors(float dt) {
     auto layer = m_editor->m_objectLayer;
     float zoom = layer->getScale();
-    float k = std::min(1.f, dt * 18.f); // suaviza entre pacotes (15/s)
+    float k = std::min(1.f, dt * 18.f); // smooth between packets (15/s)
     for (auto& [id, c] : m_cursors) {
         auto p = c.label->getPosition();
         c.label->setPosition(p + (c.target - p) * k);
@@ -891,7 +895,7 @@ void Session::updateCursors(float dt) {
     else for (auto& [id, peer] : m_clientToPeer) m_net->send(peer, msg::Cursor, "1 " + text);
 }
 
-// ---- fantasmas: quem esta jogando (playtest ou Save and Play) aparece para os outros
+// ---- ghosts: whoever is playing (playtest or Save and Play) shows up for the others
 
 void Session::setGhost(uint32_t id, std::vector<int> const& v) {
     if (!m_editor || id == myId()) return;
@@ -916,9 +920,9 @@ void Session::setGhost(uint32_t id, std::vector<int> const& v) {
 void Session::updateGhosts(float dt) {
     for (auto& [id, g] : m_ghosts) {
         g.age += dt;
-        g.node->setVisible(g.age < 0.4f); // parou de jogar -> some
+        g.node->setVisible(g.age < 0.4f); // stopped playing -> hide
         auto p = g.node->getPosition();
-        // pulo grande (morreu/recomecou): teleporta em vez de deslizar
+        // big jump (died/restarted): teleport instead of sliding
         g.node->setPosition(p.getDistance(g.target) > 300 ? g.target : p + (g.target - p) * std::min(1.f, dt * 20.f));
         g.node->setRotation(g.rotation);
     }
@@ -941,8 +945,8 @@ void Session::updateStatus(float dt) {
     m_statusTimer = 0;
     std::string text = fmt::format("Collab: {} online", m_players.size());
     if (m_engine->queued() > 20) {
-        text += fmt::format("  |  sincronizando {}", m_engine->queued());
-        if (m_editor->m_playbackMode != PlaybackMode::Not) text += " (entra ao parar o teste)";
+        text += fmt::format("  |  syncing {}", m_engine->queued());
+        if (m_editor->m_playbackMode != PlaybackMode::Not) text += " (applies when the test stops)";
     }
     m_status->setString(text.c_str());
 }

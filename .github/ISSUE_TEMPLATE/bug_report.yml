@@ -1,0 +1,39 @@
+name: Bug report
+description: Something broke, desynced or crashed
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Were you the host or a guest?
+      options: [Host, Guest, Not in a room]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Live Collab version
+      placeholder: v1.2.0
+    validations:
+      required: true
+  - type: input
+    id: players
+    attributes:
+      label: Players in the room and VPN
+      placeholder: 3 players, Tailscale
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Drag in the newest file from `Geometry Dash\geode\logs`.
+        If the game crashed, also the newest file from `Geometry Dash\geode\crashlogs`.
+    validations:
+      required: true

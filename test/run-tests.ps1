@@ -1,4 +1,4 @@
-# Compila e roda o autoteste (nao precisa do GD nem do Geode).
+# Builds and runs the self-test (needs neither GD nor Geode).
 $ErrorActionPreference = "Stop"
 $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
 $env:Path = "$installer;$env:Path"
@@ -10,6 +10,6 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
 $out = "$env:TEMP\livecollab-test"
 New-Item -ItemType Directory -Force $out | Out-Null
 cl /nologo /std:c++latest /EHsc /O2 /W3 "$PSScriptRoot\selftest.cpp" "$PSScriptRoot\..\src\net.cpp" /Fo"$out\\" /Fe"$out\selftest.exe" ws2_32.lib iphlpapi.lib
-if ($LASTEXITCODE) { throw "compilacao do teste falhou" }
+if ($LASTEXITCODE) { throw "test build failed" }
 & "$out\selftest.exe"
-if ($LASTEXITCODE) { throw "teste falhou" }
+if ($LASTEXITCODE) { throw "tests failed" }

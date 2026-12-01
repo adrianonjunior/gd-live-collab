@@ -1,5 +1,5 @@
-// Rede TCP (Winsock) numa thread propria. Sem GD/Geode: testavel sozinho.
-// A thread principal so enfileira envios e le eventos com poll() -> o jogo nunca trava em I/O.
+// TCP networking (Winsock) on its own thread. No GD/Geode: testable on its own.
+// The main thread only queues sends and reads events with poll() -> the game never blocks on I/O.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -16,18 +16,18 @@ struct NetEvent {
     enum Kind { Connected, Message, Closed } kind;
     int peer;
     char type = 0;     // Message
-    std::string data;  // Message: payload | Closed: motivo
+    std::string data;  // Message: payload | Closed: reason
 };
 
 class Net {
 public:
-    static constexpr int kHostPeer = 1; // no cliente, o host e sempre o peer 1
+    static constexpr int kHostPeer = 1; // on the client, the host is always peer 1
 
     ~Net() { stop(); }
 
-    // Abre a porta na hora (erro volta imediatamente para a UI).
+    // Opens the port right away (errors go straight back to the UI).
     bool startHost(uint16_t port, std::string& err);
-    // Conecta em segundo plano; gera Connected ou Closed(motivo).
+    // Connects in the background; yields Connected or Closed(reason).
     void startClient(std::string host, uint16_t port);
 
     void send(int peer, char type, std::string_view payload);
@@ -55,8 +55,8 @@ private:
     std::map<int, Peer> m_peers;
     std::vector<NetEvent> m_events;
     uintptr_t m_listen = ~uintptr_t(0);
-    // socket UDP local: send() manda 1 byte para acordar o select na hora
-    // (timeout curto de select no Windows dorme ~15ms, o que seria delay visivel)
+    // local UDP socket: send() writes 1 byte to wake select() immediately
+    // (a short select timeout on Windows sleeps ~15ms, which would be visible lag)
     uintptr_t m_wake = ~uintptr_t(0);
     std::string m_wakeAddr;
     int m_nextPeer = 2;

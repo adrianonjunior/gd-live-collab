@@ -15,7 +15,7 @@
 using namespace lc;
 
 namespace {
-constexpr size_t kMaxOutBuffer = 128 * 1024 * 1024; // peer lento demais -> derruba em vez de estourar RAM
+constexpr size_t kMaxOutBuffer = 128 * 1024 * 1024; // peer far too slow -> drop it instead of exhausting RAM
 constexpr SOCKET kInvalid = INVALID_SOCKET;
 
 struct WinsockInit {
@@ -25,12 +25,12 @@ struct WinsockInit {
 void tune(SOCKET s) {
     u_long nb = 1;
     ioctlsocket(s, FIONBIO, &nb);
-    BOOL nodelay = TRUE; // sem Nagle: cada edicao sai na hora
+    BOOL nodelay = TRUE; // no Nagle: every edit goes out immediately
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char const*>(&nodelay), sizeof nodelay);
 }
 
 std::string wsaError(char const* what) {
-    return std::string(what) + " (erro " + std::to_string(WSAGetLastError()) + ")";
+    return std::string(what) + " (error " + std::to_string(WSAGetLastError()) + ")";
 }
 }
 
@@ -65,7 +65,7 @@ bool Net::startHost(uint16_t port, std::string& err) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == SOCKET_ERROR) {
-        err = WSAGetLastError() == WSAEADDRINUSE ? "Porta " + std::to_string(port) + " ja esta em uso" : wsaError("bind");
+        err = WSAGetLastError() == WSAEADDRINUSE ? "Port " + std::to_string(port) + " is already in use" : wsaError("bind");
         closesocket(s);
         return false;
     }
@@ -90,7 +90,7 @@ void Net::runClientConnect() {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(m_host.c_str(), std::to_string(m_port).c_str(), &hints, &res) != 0 || !res) {
-        push({NetEvent::Closed, kHostPeer, 0, "Endereco invalido: " + m_host});
+        push({NetEvent::Closed, kHostPeer, 0, "Invalid address: " + m_host});
         return;
     }
     SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
@@ -98,7 +98,7 @@ void Net::runClientConnect() {
     connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen));
     freeaddrinfo(res);
 
-    // espera ate 6s em fatias de 100ms (stop() nunca fica preso esperando)
+    // wait up to 6s in 100ms slices (stop() never gets stuck waiting)
     fd_set w, e;
     int ready = 0;
     for (int i = 0; i < 60 && !m_stop && ready == 0; ++i) {
@@ -111,8 +111,8 @@ void Net::runClientConnect() {
         getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &len) != 0 || soErr != 0) {
         closesocket(s);
         push({NetEvent::Closed, kHostPeer, 0,
-              "Nao foi possivel conectar em " + m_host + ":" + std::to_string(m_port) +
-              ".\nConfira o IP (Radmin/Tailscale), a porta e se o host esta hospedando."});
+              "Could not connect to " + m_host + ":" + std::to_string(m_port) +
+              ".\nCheck the IP (Radmin/Tailscale), the port, and that the host is hosting."});
         return;
     }
     {
@@ -134,7 +134,7 @@ void Net::run() {
         int count = 0;
         {
             std::lock_guard lock(m_mutex);
-            if (m_isClient && m_peers.empty()) return; // cliente sem conexao: acabou
+            if (m_isClient && m_peers.empty()) return; // client without a connection: done
             FD_SET(static_cast<SOCKET>(m_wake), &r);
             if (m_listen != kInvalid) { FD_SET(static_cast<SOCKET>(m_listen), &r); ++count; }
             for (auto& [id, p] : m_peers) {
@@ -144,7 +144,7 @@ void Net::run() {
                 ++count;
             }
         }
-        timeval tv{0, 100000}; // so limite de seguranca: dados e wake() acordam na hora
+        timeval tv{0, 100000}; // just a safety cap: data and wake() wake it up immediately
         if (select(0, &r, &w, nullptr, &tv) == SOCKET_ERROR) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             continue;
@@ -176,13 +176,13 @@ void Net::run() {
                 auto s = static_cast<SOCKET>(p.sock);
                 if (FD_ISSET(s, &r)) {
                     int n = recv(s, buf.data(), static_cast<int>(buf.size()), 0);
-                    if (n == 0) { toDrop.push_back({id, "Conexao encerrada"}); continue; }
+                    if (n == 0) { toDrop.push_back({id, "Connection closed"}); continue; }
                     if (n < 0) {
-                        if (WSAGetLastError() != WSAEWOULDBLOCK) { toDrop.push_back({id, "Conexao perdida"}); continue; }
+                        if (WSAGetLastError() != WSAEWOULDBLOCK) { toDrop.push_back({id, "Connection lost"}); continue; }
                     } else {
                         p.in.append(buf.data(), n);
                     }
-                    // extrai frames completos
+                    // extract complete frames
                     size_t off = 0;
                     bool bad = false;
                     while (p.in.size() - off >= 5) {
@@ -194,14 +194,14 @@ void Net::run() {
                         off += 4 + len;
                     }
                     p.in.erase(0, off);
-                    if (bad) { toDrop.push_back({id, "Dados invalidos"}); continue; }
+                    if (bad) { toDrop.push_back({id, "Invalid data"}); continue; }
                 }
                 if (!p.out.empty() && FD_ISSET(s, &w)) {
                     int n = ::send(s, p.out.data(), static_cast<int>(std::min<size_t>(p.out.size(), 1 << 20)), 0);
                     if (n > 0) p.out.erase(0, n);
-                    else if (WSAGetLastError() != WSAEWOULDBLOCK) { toDrop.push_back({id, "Conexao perdida"}); continue; }
+                    else if (WSAGetLastError() != WSAEWOULDBLOCK) { toDrop.push_back({id, "Connection lost"}); continue; }
                 }
-                if (p.closing && p.out.empty()) toDrop.push_back({id, "Desconectado"});
+                if (p.closing && p.out.empty()) toDrop.push_back({id, "Disconnected"});
             }
         }
         for (auto& ev : received) push(std::move(ev));
@@ -279,7 +279,7 @@ std::vector<std::string> Net::localIPv4s() {
             inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof ip);
             std::string s = ip;
             if (s.starts_with("127.") || s.starts_with("169.254.")) continue;
-            // Radmin (26.x) e Tailscale (100.x) primeiro: sao os IPs que os amigos usam
+            // Radmin (26.x) and Tailscale (100.x) first: those are the IPs friends use
             bool vpn = s.starts_with("26.") || s.starts_with("100.");
             if (vpn) out.insert(out.begin(), s); else out.push_back(s);
         }
