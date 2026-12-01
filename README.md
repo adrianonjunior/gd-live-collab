@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Live Collab: build Geometry Dash levels together, in real time" width="100%">
+  <img src="assets/banner.gif" alt="Live Collab: build Geometry Dash levels together, live" width="100%">
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/adrianonjunior/gd-live-collab?style=for-the-badge&color=ff4fe6&label=release"></a>
-  <a href="../../releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/adrianonjunior/gd-live-collab/total?style=for-the-badge&color=3ef0ff"></a>
-  <img alt="Geometry Dash 2.2091" src="https://img.shields.io/badge/Geometry%20Dash-2.2091-b6ff4a?style=for-the-badge">
-  <img alt="Geode 6.1.0" src="https://img.shields.io/badge/Geode-6.1.0-a259ff?style=for-the-badge">
-  <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-24104f?style=for-the-badge">
+  <a href="../../releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/adrianonjunior/gd-live-collab?style=for-the-badge&color=FA3B54&label=release&labelColor=1a1020"></a>
+  <a href="../../releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/adrianonjunior/gd-live-collab/total?style=for-the-badge&color=FDBA02&labelColor=1a1020"></a>
+  <img alt="Geometry Dash 2.2091" src="https://img.shields.io/badge/Geometry%20Dash-2.2091-97F728?style=for-the-badge&labelColor=1a1020">
+  <img alt="Geode 6.1.0" src="https://img.shields.io/badge/Geode-6.1.0-2F88F8?style=for-the-badge&labelColor=1a1020">
+  <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-E945F7?style=for-the-badge&labelColor=1a1020">
 </p>
 
 <p align="center">
@@ -136,7 +136,7 @@ Requires Visual Studio with *Desktop development with C++*, the [Geode CLI](http
 | `src/test/test_mode.cpp` | In-game test bots (only with `-Test`) |
 | `test/` | Self-test and in-game test scripts |
 | `dist/` | Installer and readme shipped in the release zip |
-| `assets/` | Logo and banner (SVG sources + PNG) |
+| `assets/` | Animated logo and banner (`make-banner.ps1` rebuilds the banner from the logo) |
 
 ## 🐞 Reporting bugs
 
