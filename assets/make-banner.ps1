@@ -1,5 +1,5 @@
 # Builds the README banner from the animated logo (assets/logo.gif):
-#   assets/banner.gif  animated, title and chip colors cycle with the logo
+#   assets/banner-poster.gif  animated, title and chip colors cycle with the logo
 #   assets/banner.png  static first frame (GitHub social preview)
 # Needs Microsoft Edge (renders the SVG), ffmpeg and ImageMagick on PATH.
 $ErrorActionPreference = "Stop"
@@ -55,5 +55,5 @@ for ($f = 0; $f -lt $frames; $f++) {
 Start-Sleep 1
 Copy-Item "$work\banner-0.png" "$here\banner.png" -Force
 # 12 frames at 120 ms, like the logo; one shared palette keeps colors stable
-ffmpeg -y -loglevel error -framerate 25/3 -i "$work\banner-%d.png" -vf "scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160:stats_mode=full[p];[b][p]paletteuse=dither=none" -loop 0 "$here\banner.gif"
-Get-Item "$here\banner.gif", "$here\banner.png" | ForEach-Object { "$($_.Name) $([int]($_.Length / 1KB)) KB" }
+ffmpeg -y -loglevel error -framerate 25/3 -i "$work\banner-%d.png" -vf "scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160:stats_mode=full[p];[b][p]paletteuse=dither=none" -loop 0 "$here\banner-poster.gif"
+Get-Item "$here\banner-poster.gif", "$here\banner.png" | ForEach-Object { "$($_.Name) $([int]($_.Length / 1KB)) KB" }
