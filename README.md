@@ -35,7 +35,7 @@
 | ▶️ **Save and Play in the room** | Play the level as it was when you clicked, then land back in the editor with everything your friends changed meanwhile. |
 | 👥 **Players tab** | Who is online, whether they are editing, testing or playing, and their ping. |
 | 🏠 **Self-hosted** | One player hosts (the server lives inside the mod); friends join by IP over Radmin VPN or Tailscale. No accounts, no third-party servers. |
-| 🪶 **Light** | ~170 KB, no extra dependencies, networking on its own thread so the game never waits on the network. |
+| 🪶 **Light** | ~300 KB (half of it is the icon), no extra dependencies, networking on its own thread so the game never waits on the network. |
 
 ## 📦 Requirements
 
