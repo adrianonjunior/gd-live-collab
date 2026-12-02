@@ -1,85 +1,59 @@
+// Session lifecycle and network: hosting/joining, messages, reconnect, chat, history, permissions, locks.
 #include "session.hpp"
+#include "util.hpp"
 
 #include <Geode/binding/EditorUI.hpp>
 #include <Geode/binding/GameLevelManager.hpp>
 #include <Geode/binding/GameManager.hpp>
 #include <Geode/binding/GameObject.hpp>
 #include <Geode/binding/GJGameLevel.hpp>
+#include <Geode/binding/GJGameLoadingLayer.hpp>
 #include <Geode/binding/LevelEditorLayer.hpp>
-#include <Geode/binding/LevelSettingsObject.hpp>
 #include <Geode/binding/LocalLevelManager.hpp>
-#include <Geode/ui/Notification.hpp>
 
-#include <chrono>
+#include <random>
+#include <set>
 
 using namespace geode::prelude;
 using namespace lc;
 
 namespace {
-constexpr size_t kApplyBudget = 600;     // remote ops applied per frame
-constexpr size_t kRoundRobin = 150;      // objects checked per frame (safety net)
-constexpr size_t kFullScanBudget = 3000; // per frame after undo/redo
 constexpr float kHashInterval = 2.f;
 constexpr float kPingInterval = 2.f;
-constexpr float kSettingsInterval = 0.5f;
+constexpr int64_t kTimeoutMs = 20000;    // no message for this long = connection lost
+constexpr int64_t kReconnectForMs = 60000;
+constexpr int64_t kRejoinWindowMs = 5 * 60 * 1000;
+constexpr int64_t kFrameBudgetMs = 10;   // time per frame for applying remote edits
 
-void notify(std::string const& text, NotificationIcon icon = NotificationIcon::Info) {
-    Notification::create(text, icon)->show();
+uint64_t randomToken() {
+    std::random_device rd;
+    uint64_t t = (uint64_t(rd()) << 32) ^ rd();
+    return t ? t : 1;
 }
 
-ccColor3B colorFor(uint32_t id) {
-    static ccColor3B const colors[] = {{255, 90, 90}, {90, 200, 255}, {120, 255, 120}, {255, 210, 80}, {220, 120, 255}};
-    return colors[id % 5];
-}
-
-int64_t nowMs() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
-
-// PlayLayer of the scene on screen (never a stored pointer that may have been destroyed)
-PlayLayer* runningPlayLayer() {
-    auto scene = CCDirector::get()->getRunningScene();
-    return scene ? scene->getChildByType<PlayLayer>(0) : nullptr;
-}
-
-// Header keys that change on their own or are view preferences (not part of the level itself)
-bool volatileHeaderKey(std::string_view key) {
-    return key == "kS39" || key == "kA47" || key == "kA50";
-}
-
-std::string stripVolatile(std::string_view header) {
-    auto parts = split(header, ',');
-    std::string out;
-    for (size_t i = 0; i + 1 < parts.size(); i += 2) {
-        if (volatileHeaderKey(parts[i])) continue;
-        if (!out.empty()) out += ',';
-        out.append(parts[i]).append(",").append(parts[i + 1]);
+// Which level settings changed, in words (for the history)
+std::string settingsChange(std::string_view before, std::string_view after) {
+    static std::pair<char const*, char const*> const names[] = {
+        {"kA2", "game mode"}, {"kA4", "speed"}, {"kA3", "mini"}, {"kA8", "dual"}, {"kA22", "platformer mode"},
+        {"kA6", "background"}, {"kA7", "ground"}, {"kA25", "middleground"}, {"kA17", "ground line"}, {"kA18", "font"},
+        {"kS38", "colors"}, {"kA13", "song offset"}, {"kA15", "fade in"}, {"kA16", "fade out"}, {"kA28", "mirror mode"},
+        {"kA10", "2-player mode"}, {"kA11", "flip gravity"}, {"kA14", "guidelines"},
+    };
+    auto b = split(before, '\t'), a = split(after, '\t');
+    std::vector<std::string> changed;
+    if (b.size() == 4 && a.size() == 4 && (b[1] != a[1] || b[2] != a[2])) changed.push_back("the song");
+    if (!b.empty() && !a.empty()) {
+        for (auto& [key, name] : names)
+            if (headerValue(b[0], key) != headerValue(a[0], key) && changed.size() < 3) changed.push_back(name);
+    }
+    if (changed.empty()) return "changed the level settings";
+    std::string out = "changed the ";
+    for (size_t i = 0; i < changed.size(); ++i) {
+        auto& c = changed[i];
+        out += i == 0 ? (c.starts_with("the ") ? c.substr(4) : c) : (i + 1 == changed.size() ? " and " : ", ") + c;
     }
     return out;
 }
-
-std::string_view headerValue(std::string_view header, std::string_view key) {
-    auto parts = split(header, ',');
-    for (size_t i = 0; i + 1 < parts.size(); i += 2) if (parts[i] == key) return parts[i + 1];
-    return {};
-}
-
-// Child of the attached editor: onExit runs when the editor leaves the stage, before GD frees it.
-class EditorWatch : public CCNode {
-public:
-    bool armed = true;
-    static EditorWatch* create() {
-        auto ret = new EditorWatch();
-        ret->init();
-        ret->autorelease();
-        return ret;
-    }
-    void onExit() override {
-        CCNode::onExit();
-        if (std::exchange(armed, false)) Session::get().onEditorExit();
-    }
-};
 }
 
 Session& Session::get() {
@@ -108,8 +82,19 @@ bool Session::host(LevelEditorLayer* editor, uint16_t port, std::string name, st
     m_port = port;
     start(Role::Host);
     m_engine->startHost();
-    m_players = {{SyncEngine::kHostId, {m_name, 'E', 0}}};
+    // locked objects and view-only players: the host refuses those edits (and corrects the sender)
+    m_engine->setAllow([this](uint32_t client, Op const& op) {
+        auto p = m_players.find(client);
+        if (p == m_players.end() || p->second.viewOnly) return false;
+        if (op.kind == 'M' || op.kind == 'R') {
+            auto owner = m_lockOwner.find(op.id);
+            if (owner != m_lockOwner.end() && owner->second != client) return false;
+        }
+        return true;
+    });
+    m_players = {{SyncEngine::kHostId, {m_name, 'E', 0, 0, false}}};
     attach(editor, false);
+    addEvent(SyncEngine::kHostId, "opened the room");
     return true;
 }
 
@@ -117,10 +102,12 @@ void Session::join(std::string address, uint16_t port, std::string name, std::st
     if (active()) return;
     m_name = sanitizeName(name);
     m_password = std::move(password);
+    m_address = std::move(address);
     m_port = port;
     m_joinTimer = 0;
+    m_token = 0;
     m_net = std::make_unique<Net>();
-    m_net->startClient(std::move(address), port);
+    m_net->startClient(m_address, port);
     start(Role::Client);
 }
 
@@ -128,15 +115,30 @@ void Session::leave(std::string const& reason) {
     if (!active()) return;
     log::info("Live Collab: left the room ({})", reason.empty() ? "silent" : reason);
     CCDirector::get()->getScheduler()->unscheduleUpdateForTarget(this);
-    if (m_net) m_net->stop();
+    if (m_net) {
+        // the host says goodbye, so nobody tries to reconnect to a room that is gone
+        if (m_role == Role::Host) for (auto& [id, c] : m_clients) m_net->send(c.peer, msg::Reject, "The host closed the room.");
+        m_net->stop(m_role == Role::Host);
+    }
     m_net.reset();
     detachEditor();
     m_engine.reset();
     m_peerToClient.clear();
-    m_clientToPeer.clear();
+    m_clients.clear();
+    m_departed.clear();
+    m_lockOwner.clear();
+    m_locks.clear();
+    m_sentSelection.clear();
     m_players.clear();
+    m_chat.clear();
+    m_unread = 0;
+    m_history.clear();
+    m_historySettings.clear();
     m_nextClient = 2;
-    m_welcomed = m_levelOpened = false;
+    m_welcomed = m_levelOpened = m_snapshotOpen = false;
+    m_reconnecting = m_rebasePending = false;
+    m_rebase.clear();
+    m_joinOps.clear();
     m_playRequested = m_away = m_editorLeft = false;
     m_awayLevel = nullptr;
     m_roomLevel = nullptr;
@@ -154,51 +156,40 @@ void Session::onEditorExit() {
     m_editorLeft = true;
 }
 
-void Session::detachEditor() {
-    if (auto watch = static_cast<EditorWatch*>(m_watch.data()); watch && std::exchange(watch->armed, false))
-        watch->removeFromParent(); // editor still on stage (leave() from our update)
-    m_watch = nullptr;
-    detachVisuals();
-    m_byObj.clear();
-    m_byId.clear();
-    m_prevSel.clear();
-    m_dirty.clear();
-    m_removedRemote.clear();
-    m_clearUndo = false;
-    m_editor = nullptr;
-}
-
-void Session::detachVisuals() {
-    // Ref keeps the nodes alive even if the editor is already gone: removing is always safe
-    for (auto& [id, c] : m_cursors) c.label->removeFromParent();
-    m_cursors.clear();
-    for (auto& [id, g] : m_ghosts) g.node->removeFromParent();
-    m_ghosts.clear();
-    if (m_status) m_status->removeFromParent();
-    m_status = nullptr;
-}
-
-void Session::removePlayerVisuals(uint32_t id) {
-    if (auto c = m_cursors.find(id); c != m_cursors.end()) { c->second.label->removeFromParent(); m_cursors.erase(c); }
-    if (auto g = m_ghosts.find(id); g != m_ghosts.end()) { g->second.node->removeFromParent(); m_ghosts.erase(g); }
-}
-
 std::string Session::debugInfo() const {
     int ghostsSeen = 0;
     for (auto& [id, g] : m_ghosts) ghostsSeen += g.age < 0.4f;
-    auto gm = GameManager::get();
-    auto scene = CCDirector::get()->getRunningScene();
-    auto onScreen = scene ? scene->getChildByType<LevelEditorLayer>(0) : nullptr;
-    return fmt::format("gm.gameLayer={} gm.editor={} onScreen={} | role={} editor={} away={} objs={} tracked={} canon={} queued={} players={} ghosts={}",
-                       (void*)gm->m_gameLayer, (void*)gm->m_levelEditorLayer, (void*)onScreen,
+    size_t locks = 0;
+    for (auto& [id, ids] : m_locks) locks += ids.size();
+    return fmt::format("role={} editor={} away={} objs={} tracked={} canon={} queued={} players={} ghosts={} locks={} chat={} reconnecting={}",
                        int(m_role), m_editor ? "yes" : "no", m_away, m_editor ? m_editor->m_objects->count() : 0,
                        m_byId.size(), m_engine ? m_engine->objectCount() : 0, m_engine ? m_engine->queued() : 0,
-                       m_players.size(), ghostsSeen);
+                       m_players.size(), ghostsSeen, locks, m_chat.size(), m_reconnecting);
+}
+
+void Session::testNetFault(bool freeze) {
+    if (!m_net) return;
+    if (freeze) m_net->setTestFrozen(true);
+    else if (m_role == Role::Client) startReconnect("test: connection killed");
+}
+
+int Session::mySlot() const {
+    auto it = m_players.find(myId());
+    return it == m_players.end() ? 0 : it->second.slot;
+}
+
+bool Session::viewOnly() const {
+    auto it = m_players.find(myId());
+    return it != m_players.end() && it->second.viewOnly;
 }
 
 void Session::prepareForPlay() {
     if (!m_editor) return;
     flushLocal(); // whatever was just edited goes out before the editor closes
+    // nothing selected while away: others can edit those objects
+    m_sentSelection.clear();
+    if (m_role == Role::Host) releaseLocks(SyncEngine::kHostId);
+    else if (m_net) m_net->send(Net::kHostPeer, msg::Select, "");
     m_playRequested = true;
     m_awayLevel = m_editor->m_level;
     m_returnTries = 0;
@@ -209,7 +200,9 @@ void Session::prepareForPlay() {
 void Session::update(float dt) {
     pollNet();
     if (!active()) return;
-    if (m_role == Role::Client && !m_welcomed && (m_joinTimer += dt) > 15.f) {
+    updateNetwork(dt);
+    if (!active()) return;
+    if (m_role == Role::Client && !m_welcomed && !m_reconnecting && (m_joinTimer += dt) > 15.f) {
         leave();
         FLAlertLayer::create("Live Collab", "The host did not answer.\nAsk them to reopen GD (or update the mod) and try again.", "OK")->show();
         return;
@@ -241,7 +234,9 @@ void Session::update(float dt) {
     }
     if (m_away) {
         auto scene = CCDirector::get()->getRunningScene();
-        bool settled = scene && !typeinfo_cast<CCTransitionScene*>(scene);
+        // GD's own loading screen (it takes the player back to the editor, over several frames on big
+        // levels) is still a transition: interrupting it leaves the new editor half built
+        bool settled = scene && !typeinfo_cast<CCTransitionScene*>(scene) && !scene->getChildByType<GJGameLoadingLayer>(0);
         if (auto pl = runningPlayLayer()) {
             m_awayTimer = 0;
             m_returnTries = 0;
@@ -267,41 +262,78 @@ void Session::update(float dt) {
         if (m_editor->m_playbackMode != PlaybackMode::Not) m_settle = 3;
         else if (m_settle > 0) --m_settle;
 
-        auto reloading = [&] { return m_reloadUntilReset && m_engine->resets() < m_reloadUntilReset; };
+        // reloading: waiting for the room's snapshot, or rebuilding the level from it (no local scanning meanwhile)
+        auto reloading = [&] { return (m_reloadUntilReset && m_engine->resets() < m_reloadUntilReset) || m_rebuilding; };
         if (m_settle == 0) {
             if (!reloading() && !m_engine->idle()) {
-                // record local creates/deletes first: applying a remote edit to an object GD already
-                // removed (and we have not noticed yet) removes it twice and crashes the game
+                // record local creates/deletes first, so remote edits never meet a stale object
                 std::vector<Op> ops;
                 diffPointers(ops);
-                m_lastCount = m_editor->m_objects->count();
                 m_engine->localOps(std::move(ops));
             }
-            m_engine->process(*this, kApplyBudget);
+            auto t0 = nowMs();
+            do m_engine->process(*this, 2000);
+            while (!m_engine->idle() && nowMs() - t0 < kFrameBudgetMs);
             purgeUndo();
             if (!reloading()) m_reloadUntilReset = 0;
-            if (!reloading() && m_engine->idle() && !m_engine->awaitingSnapshot()) scanLocal(dt);
+            bool settled = !reloading() && m_engine->idle() && !m_engine->awaitingSnapshot();
+            if (settled && m_rebasePending) rebaseAfterReconnect();
+            if (settled) scanLocal(dt);
         }
         updateCursors(dt);
         updateGhosts(dt);
+        updateLocks(dt);
         updateStatus(dt);
     }
+    m_keepAlive.clear();
 
-    if (m_role == Role::Client && m_engine->takeResyncRequest()) {
+    if (m_role == Role::Client && m_net && m_welcomed && !m_reconnecting && m_engine->takeResyncRequest()) {
         log::warn("Live Collab: state diverged, asking the host for a resync");
         m_net->send(Net::kHostPeer, msg::Resync, "");
     }
-    if (m_role == Role::Host && !m_clientToPeer.empty()) {
+}
+
+void Session::updateNetwork(float dt) {
+    auto now = nowMs();
+    if (m_role == Role::Host) {
+        for (auto it = m_departed.begin(); it != m_departed.end();) it = it->second.until < now ? m_departed.erase(it) : std::next(it);
+        std::vector<uint32_t> dead;
+        for (auto& [id, c] : m_clients) {
+            c.chatBudget = std::min(5.f, c.chatBudget + dt / 0.6f);
+            if (now - c.lastSeen > kTimeoutMs) dead.push_back(id);
+        }
+        for (auto id : dead) {
+            m_net->close(m_clients[id].peer);
+            dropClient(id, "lost connection", true);
+        }
+        if (m_clients.empty()) return;
         if ((m_hashTimer += dt) >= kHashInterval) {
             m_hashTimer = 0;
             sendEngine(0, msg::Hash, std::to_string(m_engine->hash()));
         }
         if ((m_pingTimer += dt) >= kPingInterval) {
             m_pingTimer = 0;
-            sendEngine(0, msg::Ping, std::to_string(nowMs()));
+            sendEngine(0, msg::Ping, std::to_string(now));
             broadcastPeers(); // carries the pings from the previous round
         }
+        return;
     }
+    if (m_reconnecting) {
+        if (now - m_reconnectStart > kReconnectForMs) {
+            auto host = nameOf(SyncEngine::kHostId);
+            leave("Lost connection to the host. Your copy stays in your levels as \"Collab " + host + "\".");
+            return;
+        }
+        if (!m_net && now >= m_reconnectNext) {
+            log::info("Live Collab: reconnecting to {}:{}", m_address, m_port);
+            m_net = std::make_unique<Net>();
+            m_net->startClient(m_address, m_port);
+            m_reconnectNext = now + 3000;
+        }
+        return;
+    }
+    // the host pings every 2 s: a long silence means the connection died without closing
+    if (m_welcomed && m_lastHostMessage && now - m_lastHostMessage > kTimeoutMs) startReconnect("the host stopped answering");
 }
 
 void Session::updateMyState() {
@@ -309,26 +341,38 @@ void Session::updateMyState() {
     if (state == m_myState || !m_engine || !myId()) return;
     m_myState = state;
     if (auto it = m_players.find(myId()); it != m_players.end()) it->second.state = state;
-    if (m_role == Role::Client) m_net->send(Net::kHostPeer, msg::State, std::string(1, state));
+    if (m_role == Role::Client) { if (m_net) m_net->send(Net::kHostPeer, msg::State, std::string(1, state)); }
     else broadcastPeers();
 }
 
 // ---------------------------------------------------------------- network
 
 void Session::sendEngine(uint32_t to, char type, std::string const& payload) {
+    // host: every edit the room accepts passes here once (broadcast), which is what the history shows
+    if (m_role == Role::Host && type == msg::Ops && to == 0) {
+        auto nl = payload.find('\n');
+        uint32_t origin;
+        if (nl != std::string::npos && parseNum(std::string_view(payload).substr(0, nl), origin))
+            recordOps(origin, std::string_view(payload).substr(nl + 1));
+    }
     if (!m_net) return;
-    if (m_role == Role::Client) { m_net->send(Net::kHostPeer, type, payload); return; }
-    if (to != 0) {
-        if (auto it = m_clientToPeer.find(to); it != m_clientToPeer.end()) m_net->send(it->second, type, payload);
+    if (m_role == Role::Client) {
+        if (!m_reconnecting) m_net->send(Net::kHostPeer, type, payload);
         return;
     }
-    for (auto& [id, peer] : m_clientToPeer) m_net->send(peer, type, payload);
+    if (to != 0) {
+        if (auto it = m_clients.find(to); it != m_clients.end()) m_net->send(it->second.peer, type, payload);
+        return;
+    }
+    for (auto& [id, c] : m_clients) m_net->send(c.peer, type, payload);
 }
 
 void Session::pollNet() {
     if (!m_net) return;
-    for (auto& ev : m_net->poll()) {
-        if (!active()) return; // leave() during the loop
+    auto net = m_net.get();
+    auto events = net->poll();
+    for (auto& ev : events) {
+        if (!active() || m_net.get() != net) return; // left, or the connection was replaced during the loop
         if (m_role == Role::Host) onHostMessage(ev.peer, ev);
         else onClientMessage(ev);
     }
@@ -339,42 +383,24 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
     if (ev.kind == NetEvent::Connected) return; // wait for the Hello
     if (ev.kind == NetEvent::Closed) {
         if (known == m_peerToClient.end()) return;
-        uint32_t id = known->second;
-        notify(m_players[id].name + " left");
-        m_players.erase(id);
-        m_clientToPeer.erase(id);
-        m_peerToClient.erase(known);
-        removePlayerVisuals(id);
-        broadcastPeers();
+        log::info("Live Collab: connection of {} closed: {}", nameOf(known->second), ev.data);
+        dropClient(known->second, "left", true);
         return;
     }
-
-    auto reject = [&](std::string why) {
-        m_net->send(peer, msg::Reject, why);
-        m_net->closeAfterFlush(peer);
-    };
-
     if (known == m_peerToClient.end()) {
-        auto parts = split(ev.data, '\n');
-        uint32_t proto = 0;
-        if (ev.type != msg::Hello || parts.size() != 3 || !parseNum(parts[0], proto)) return reject("Invalid connection");
-        if (proto != kProtoVersion) return reject("Your Live Collab version differs from the host's. Everyone needs the same version.");
-        if (parts[2] != m_password) return reject("Wrong password");
-        if (m_players.size() >= kMaxPlayers) return reject("Room is full (max 5 players)");
-
-        uint32_t id = m_nextClient++;
-        m_peerToClient[peer] = id;
-        m_clientToPeer[id] = peer;
-        m_players[id] = {sanitizeName(parts[1]), 'E', -1};
-        m_net->send(peer, msg::Welcome, std::to_string(id));
-        broadcastPeers();
-        sendSnapshot(id);
-        log::info("Live Collab: {} joined (id {}), snapshot with {} objects", m_players[id].name, id, m_engine->objectCount());
-        notify(m_players[id].name + " joined", NotificationIcon::Success);
+        if (ev.type == msg::Hello) onHello(peer, ev.data);
+        else m_net->closeAfterFlush(peer);
         return;
     }
 
     uint32_t id = known->second;
+    auto& client = m_clients[id];
+    client.lastSeen = nowMs();
+    auto reject = [&](std::string why) {
+        m_net->send(peer, msg::Reject, why);
+        m_net->closeAfterFlush(peer);
+        dropClient(id, "was disconnected (" + why + ")", false);
+    };
     switch (ev.type) {
     case msg::Ops: {
         std::vector<Op> ops;
@@ -391,7 +417,10 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
     case msg::State:
         if (ev.data.size() == 1 && std::string_view("ETJ").find(ev.data[0]) != std::string_view::npos) {
             m_players[id].state = ev.data[0];
-            if (ev.data[0] == 'J') { if (auto c = m_cursors.find(id); c != m_cursors.end()) c->second.label->setVisible(false); }
+            if (ev.data[0] == 'J') {
+                releaseLocks(id); // playing the level: not editing anything
+                if (auto c = m_cursors.find(id); c != m_cursors.end()) c->second.label->setVisible(false);
+            }
             broadcastPeers();
         }
         break;
@@ -406,7 +435,7 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
         if (p.size() != 2 || !parseNum(p[0], x) || !parseNum(p[1], y)) break;
         setCursor(id, x, y);
         auto relay = std::to_string(id) + " " + std::string(ev.data);
-        for (auto& [other, otherPeer] : m_clientToPeer) if (other != id) m_net->send(otherPeer, msg::Cursor, relay);
+        for (auto& [other, c] : m_clients) if (other != id) m_net->send(c.peer, msg::Cursor, relay);
         break;
     }
     case msg::Ghost: {
@@ -414,54 +443,187 @@ void Session::onHostMessage(int peer, NetEvent const& ev) {
         if (!parseInts(ev.data, v, 6)) break;
         setGhost(id, v);
         auto relay = std::to_string(id) + " " + std::string(ev.data);
-        for (auto& [other, otherPeer] : m_clientToPeer) if (other != id) m_net->send(otherPeer, msg::Ghost, relay);
+        for (auto& [other, c] : m_clients) if (other != id) m_net->send(c.peer, msg::Ghost, relay);
+        break;
+    }
+    case msg::Chat: {
+        auto text = sanitizeChat(ev.data);
+        if (text.empty() || client.chatBudget < 1) break; // at most ~5 messages in a burst
+        client.chatBudget -= 1;
+        addChat(id, text);
+        auto relay = std::to_string(id) + " " + text;
+        for (auto& [other, c] : m_clients) if (other != id) m_net->send(c.peer, msg::Chat, relay);
+        break;
+    }
+    case msg::Select: {
+        std::vector<uint64_t> ids;
+        if (parseIds(ev.data, ids, kMaxLocks)) setSelection(id, std::move(ids));
         break;
     }
     default: break;
     }
 }
 
+void Session::onHello(int peer, std::string_view data) {
+    auto reject = [&](std::string why) {
+        m_net->send(peer, msg::Reject, why);
+        m_net->closeAfterFlush(peer);
+    };
+    auto parts = split(data, '\n');
+    uint32_t proto = 0;
+    if (parts.size() < 3 || !parseNum(parts[0], proto)) return reject("Invalid connection");
+    if (proto != kProtoVersion) return reject("Your Live Collab version differs from the host's. Everyone needs the same version.");
+    if (parts[2] != m_password) return reject("Wrong password");
+    uint64_t token = 0;
+    if (parts.size() >= 4 && !parts[3].empty()) parseNum(parts[3], token, 16);
+
+    // A reconnect gets its old id back (same color, slot, objects), even if the old connection is still open
+    uint32_t id = 0;
+    Player player;
+    if (token) {
+        for (auto& [cid, c] : m_clients) if (c.token == token) id = cid;
+        if (id) {
+            m_peerToClient.erase(m_clients[id].peer);
+            m_net->close(m_clients[id].peer);
+            player = m_players[id];
+        } else if (auto d = m_departed.find(token); d != m_departed.end()) {
+            if (m_players.size() >= kMaxPlayers) return reject("Room is full (max 5 players)");
+            id = d->second.id;
+            player = d->second.player;
+            m_departed.erase(d);
+        }
+    }
+    bool rejoin = id != 0;
+    if (!rejoin) {
+        if (m_players.size() >= kMaxPlayers) return reject("Room is full (max 5 players)");
+        id = m_nextClient++;
+        token = randomToken();
+        std::set<int> used;
+        for (auto& [pid, p] : m_players) used.insert(p.slot);
+        while (used.contains(player.slot)) ++player.slot;
+    }
+    player.name = sanitizeName(parts[1]);
+    player.state = 'E';
+    player.ping = -1;
+    m_players[id] = player;
+    m_peerToClient[peer] = id;
+    m_clients[id] = {peer, token, nowMs()};
+    m_net->send(peer, msg::Welcome, fmt::format("{} {} {:x}", id, player.slot, token));
+    broadcastPeers();
+    sendSnapshot(id);
+    for (auto& [who, ids] : m_locks) if (who != id && !ids.empty()) m_net->send(peer, msg::Select, std::to_string(who) + " " + encodeIds(ids));
+    log::info("Live Collab: {} {} (id {}), snapshot with {} objects", player.name, rejoin ? "reconnected" : "joined", id, m_engine->objectCount());
+    notify(player.name + (rejoin ? " reconnected" : " joined"), NotificationIcon::Success);
+    addEvent(id, rejoin ? "reconnected" : "joined");
+}
+
+void Session::dropClient(uint32_t id, std::string const& why, bool remember) {
+    auto c = m_clients.find(id);
+    if (c == m_clients.end()) return;
+    m_peerToClient.erase(c->second.peer);
+    if (remember) m_departed[c->second.token] = {id, m_players[id], nowMs() + kRejoinWindowMs};
+    m_clients.erase(c);
+    releaseLocks(id);
+    auto name = m_players[id].name;
+    log::info("Live Collab: {} {}", name, why);
+    notify(name + " " + why);
+    addEvent(id, why);
+    m_players.erase(id);
+    removePlayerVisuals(id);
+    broadcastPeers();
+}
+
+void Session::kick(uint32_t id) {
+    if (m_role != Role::Host || !m_clients.contains(id)) return;
+    int peer = m_clients[id].peer;
+    m_net->send(peer, msg::Reject, "The host removed you from the room.");
+    m_net->closeAfterFlush(peer);
+    dropClient(id, "was removed by the host", false);
+}
+
+void Session::setViewOnly(uint32_t id, bool viewOnly) {
+    if (m_role != Role::Host || id == SyncEngine::kHostId) return;
+    auto p = m_players.find(id);
+    if (p == m_players.end() || p->second.viewOnly == viewOnly) return;
+    p->second.viewOnly = viewOnly;
+    if (viewOnly) releaseLocks(id);
+    addEvent(id, viewOnly ? "is now view-only" : "can edit again");
+    broadcastPeers();
+}
+
 void Session::onClientMessage(NetEvent const& ev) {
     switch (ev.kind) {
     case NetEvent::Connected:
-        m_net->send(Net::kHostPeer, msg::Hello, std::to_string(kProtoVersion) + "\n" + m_name + "\n" + m_password);
+        m_net->send(Net::kHostPeer, msg::Hello, fmt::format("{}\n{}\n{}\n{}", kProtoVersion, m_name, m_password, m_token ? fmt::format("{:x}", m_token) : ""));
         return;
     case NetEvent::Closed:
+        if (m_reconnecting) { m_net.reset(); return; } // try again in a moment
         if (!m_welcomed) {
             auto why = ev.data;
             leave();
             FLAlertLayer::create("Live Collab", why, "OK")->show();
         } else {
-            leave("Disconnected from host: " + ev.data);
+            startReconnect(ev.data);
         }
         return;
     case NetEvent::Message: break;
     }
+    m_lastHostMessage = nowMs();
 
     switch (ev.type) {
-    case msg::Reject: {
+    case msg::Reject: { // refused, kicked or room closed: never reconnect after this
         auto why = ev.data;
+        log::info("Live Collab: the host ended the connection: {}", why);
         leave();
         FLAlertLayer::create("Live Collab", why, "OK")->show();
         return;
     }
     case msg::Welcome: {
+        auto f = split(ev.data, ' ');
         uint32_t id;
-        if (!parseNum(ev.data, id) || id < 2) return leave("Invalid reply from host");
-        m_welcomed = true;
-        m_engine->startClient(id);
+        int slot;
+        uint64_t token;
+        if (f.size() != 3 || !parseNum(f[0], id) || id < 2 || !parseNum(f[1], slot) || !parseNum(f[2], token, 16))
+            return leave("Invalid reply from host");
+        m_token = token;
+        if (!m_welcomed) {
+            m_welcomed = true;
+            m_engine->startClient(id);
+            return;
+        }
+        // reconnected: keep my unconfirmed edits, rebuild from the room, then re-apply them
+        bool sameId = id == myId();
+        if (m_editor) {
+            if (m_engine->idle() && !m_reloadUntilReset) flushLocal();
+            m_rebase.clear();
+            for (auto pid : m_engine->pendingIds()) {
+                if (pid == kSettingsId) { m_rebase.push_back({pid, false, m_lastSettings, true}); continue; }
+                auto it = m_byId.find(pid);
+                bool mine = creatorOf(pid) == myId();
+                if (it == m_byId.end()) m_rebase.push_back({pid, true, {}, mine});
+                else m_rebase.push_back({pid, false, m_byObj[it->second.data()].str, mine});
+            }
+            m_rebasePending = !m_rebase.empty();
+            m_reloadUntilReset = m_engine->resets() + 1;
+        }
+        if (!sameId) m_engine->startClient(id);
+        m_engine->clientReload(); // the host sends the snapshot on its own after a Hello
+        m_reconnecting = false;
+        m_locks.clear();
+        log::info("Live Collab: reconnected (id {}, {} unconfirmed edits)", id, m_rebase.size());
+        notify("Reconnected to the room", NotificationIcon::Success);
         return;
     }
     case msg::Peers: {
-        // "id state ping name"
+        bool wasViewOnly = viewOnly();
         m_players.clear();
         for (auto line : split(ev.data, '\n')) {
             auto f = split(line, ' ');
             uint32_t id;
-            int ping;
-            if (f.size() < 4 || !parseNum(f[0], id) || f[1].size() != 1 || !parseNum(f[2], ping)) continue;
-            auto nameStart = f[0].size() + f[1].size() + f[2].size() + 3;
-            m_players[id] = {sanitizeName(line.substr(nameStart)), f[1][0], ping};
+            int ping, slot;
+            if (f.size() < 6 || !parseNum(f[0], id) || f[1].size() != 1 || !parseNum(f[2], ping) || !parseNum(f[3], slot) || f[4].empty()) continue;
+            auto nameStart = f[0].size() + f[1].size() + f[2].size() + f[3].size() + f[4].size() + 5;
+            m_players[id] = {sanitizeName(line.substr(nameStart)), f[1][0], ping, slot, f[4] == "v"};
         }
         for (auto it = m_cursors.begin(); it != m_cursors.end();) {
             if (m_players.contains(it->first)) { ++it; continue; }
@@ -473,17 +635,18 @@ void Session::onClientMessage(NetEvent const& ev) {
             it->second.node->removeFromParent();
             it = m_ghosts.erase(it);
         }
+        for (auto it = m_locks.begin(); it != m_locks.end();) it = m_players.contains(it->first) ? std::next(it) : m_locks.erase(it);
         for (auto& [id, c] : m_cursors) c.label->setVisible(m_players[id].state != 'J');
+        if (viewOnly() != wasViewOnly) {
+            notify(viewOnly() ? "The host made you view-only: your edits will not be kept" : "The host let you edit again");
+            m_sentSelection.clear();
+        }
         return;
     }
-    case msg::Snapshot: {
-        std::vector<Op> ops;
-        if (!decodeOps(ev.data, ops)) return leave("Invalid snapshot");
-        log::info("Live Collab: snapshot received with {} items", ops.size());
-        if (!m_levelOpened) openReceivedLevel(ops);
-        m_engine->hostSnapshot(std::move(ops));
+    case msg::Snapshot:
+    case msg::SnapshotMore:
+        onSnapshotChunk(ev.type, ev.data);
         return;
-    }
     case msg::Ops: {
         auto nl = ev.data.find('\n');
         uint32_t origin;
@@ -491,6 +654,7 @@ void Session::onClientMessage(NetEvent const& ev) {
         if (nl == std::string::npos || !parseNum(std::string_view(ev.data).substr(0, nl), origin) ||
             !decodeOps(std::string_view(ev.data).substr(nl + 1), ops))
             return leave("Invalid data from host");
+        if (origin != 0) recordOps(origin, std::string_view(ev.data).substr(nl + 1));
         m_engine->hostOps(origin, std::move(ops));
         return;
     }
@@ -514,19 +678,143 @@ void Session::onClientMessage(NetEvent const& ev) {
         if (parseInts(ev.data, v, 7) && v[0] > 0) setGhost(static_cast<uint32_t>(v[0]), {v.begin() + 1, v.end()});
         return;
     }
+    case msg::Chat: {
+        auto sp = ev.data.find(' ');
+        uint32_t from;
+        if (sp == std::string::npos || !parseNum(std::string_view(ev.data).substr(0, sp), from)) return;
+        auto text = sanitizeChat(std::string_view(ev.data).substr(sp + 1));
+        if (!text.empty()) addChat(from, text);
+        return;
+    }
+    case msg::Select: {
+        auto sp = ev.data.find(' ');
+        uint32_t who;
+        std::vector<uint64_t> ids;
+        auto head = std::string_view(ev.data).substr(0, sp);
+        auto rest = sp == std::string::npos ? std::string_view() : std::string_view(ev.data).substr(sp + 1);
+        if (!parseNum(head, who) || who == myId() || !parseIds(rest, ids, kMaxLocks)) return;
+        std::sort(ids.begin(), ids.end());
+        if (ids.empty()) m_locks.erase(who);
+        else m_locks[who] = std::move(ids);
+        return;
+    }
+    case msg::Denied: {
+        std::vector<uint64_t> ids;
+        if (!parseIds(ev.data, ids, kMaxLocks) || !m_editor) return;
+        for (auto id : ids) {
+            auto it = m_byId.find(id);
+            if (it != m_byId.end() && it->second->m_isSelected) m_editor->m_editorUI->deselectObject(it->second);
+        }
+        m_sentSelection.clear();
+        if (nowMs() - m_lastDeniedNotice > 3000) {
+            m_lastDeniedNotice = nowMs();
+            notify("Someone else is editing that object");
+        }
+        return;
+    }
     default: return;
     }
 }
 
-void Session::broadcastPeers() {
-    std::string out;
-    for (auto& [id, p] : m_players) out += fmt::format("{} {} {} {}\n", id, p.state, p.ping, p.name);
-    for (auto& [id, peer] : m_clientToPeer) m_net->send(peer, msg::Peers, out);
+void Session::startReconnect(std::string const& why) {
+    log::warn("Live Collab: connection lost ({}), reconnecting", why);
+    m_reconnecting = true;
+    m_reconnectStart = nowMs();
+    m_reconnectNext = m_reconnectStart + 1000;
+    m_net.reset();
+    m_locks.clear();
+    notify("Connection lost, reconnecting...", NotificationIcon::Loading);
 }
 
+// After a reconnect the level was rebuilt from the room: put back my edits the host never confirmed
+void Session::rebaseAfterReconnect() {
+    m_rebasePending = false;
+    std::vector<Op> ops;
+    for (auto& s : m_rebase) {
+        if (s.id == kSettingsId) {
+            if (s.str != m_lastSettings && applySettings(s.str)) ops.push_back({'S', kSettingsId, m_lastSettings});
+            continue;
+        }
+        auto it = m_byId.find(s.id);
+        if (s.deleted) {
+            if (it != m_byId.end()) {
+                apply({'R', s.id, {}});
+                ops.push_back({'R', s.id, {}});
+            }
+            continue;
+        }
+        if (it != m_byId.end()) {
+            if (m_byObj[it->second.data()].str != s.str) {
+                apply({'M', s.id, s.str});
+                ops.push_back({'M', s.id, s.str});
+            }
+            continue;
+        }
+        if (!s.mine) continue; // someone deleted it meanwhile: delete wins
+        uint64_t id = creatorOf(s.id) == myId() ? s.id : m_engine->newId();
+        apply({'A', id, s.str});
+        ops.push_back({'A', id, s.str});
+    }
+    log::info("Live Collab: re-applied {} of {} unconfirmed edits after reconnecting", ops.size(), m_rebase.size());
+    if (!ops.empty()) notify(fmt::format("Kept {} edit(s) you made while disconnected", ops.size()), NotificationIcon::Success);
+    m_rebase.clear();
+    m_engine->localOps(std::move(ops));
+}
+
+void Session::broadcastPeers() {
+    std::string out;
+    for (auto& [id, p] : m_players) out += fmt::format("{} {} {} {} {} {}\n", id, p.state, p.ping, p.slot, p.viewOnly ? "v" : "-", p.name);
+    for (auto& [id, c] : m_clients) m_net->send(c.peer, msg::Peers, out);
+}
+
+// The whole level from the canon (works even with the host away playing), in compressed chunks:
+// big levels are tens of MB of text, far more than one message should carry.
 void Session::sendSnapshot(uint32_t clientId) {
-    // everything comes from the canon: works even with the host out of the editor (playing)
-    sendEngine(clientId, msg::Snapshot, m_engine->snapshotOps());
+    auto t0 = nowMs();
+    std::vector<uint64_t> order;
+    if (m_editor && !m_rebuilding) {
+        order.reserve(m_editor->m_objects->count());
+        for (auto obj : CCArrayExt<GameObject*>(m_editor->m_objects))
+            if (auto it = m_byObj.find(obj); it != m_byObj.end()) order.push_back(it->second.id);
+    }
+    auto all = m_engine->snapshotOps(m_editor ? &order : nullptr);
+    auto chunks = splitChunks(all, kSnapshotChunk);
+    size_t sent = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        auto payload = (i + 1 == chunks.size() ? "1" : "0") + ZipUtils::compressString(std::string(chunks[i]), false, 1, 0);
+        sent += payload.size();
+        sendEngine(clientId, i == 0 ? msg::Snapshot : msg::SnapshotMore, payload);
+    }
+    log::info("Live Collab: snapshot for {}: {} objects, {} KB -> {} KB in {} chunk(s), {} ms", clientId,
+              m_engine->objectCount(), all.size() / 1024, sent / 1024, chunks.size(), nowMs() - t0);
+}
+
+void Session::onSnapshotChunk(char type, std::string_view payload) {
+    bool first = type == msg::Snapshot;
+    if (payload.empty()) return leave("Invalid snapshot from host");
+    if (!first && !m_snapshotOpen) return; // continuation of a snapshot we did not start
+    auto raw = ZipUtils::decompressString(std::string(payload.substr(1)), false, 0);
+    std::vector<Op> ops;
+    if ((raw.empty() && payload.size() > 1) || !decodeOps(raw, ops)) return leave("Invalid snapshot from host");
+    bool last = payload[0] == '1';
+    m_snapshotOpen = !last;
+    if (!m_levelOpened) {
+        // first time: gather the whole level and let GD load it the normal way (fast, and exactly like
+        // opening a level); the engine then only recognizes the objects that are already there
+        if (first) {
+            m_joinOps.clear();
+            log::info("Live Collab: receiving the level from the host");
+            notify("Receiving the level from the host...", NotificationIcon::Loading);
+        }
+        std::move(ops.begin(), ops.end(), std::back_inserter(m_joinOps));
+        if (last) {
+            openReceivedLevel(m_joinOps);
+            m_engine->hostSnapshot(std::move(m_joinOps), true, true);
+            m_joinOps.clear();
+        }
+        return;
+    }
+    m_engine->hostSnapshot(std::move(ops), first, last);
 }
 
 void Session::openReceivedLevel(std::vector<Op> const& snapshot) {
@@ -538,10 +826,10 @@ void Session::openReceivedLevel(std::vector<Op> const& snapshot) {
         auto parts = split(op.data, '\t');
         header = std::string(parts[0]);
         song = {parts[1], parts[2], parts[3]};
+        m_historySettings = op.data;
     }
 
-    auto hostName = m_players.contains(SyncEngine::kHostId) ? m_players[SyncEngine::kHostId].name : std::string("host");
-    auto name = "Collab " + hostName;
+    auto name = "Collab " + nameOf(SyncEngine::kHostId);
     // Rejoining the same room reuses its copy (the snapshot replaces the content) instead of
     // creating a new level on every connection
     GJGameLevel* level = nullptr;
@@ -562,421 +850,154 @@ void Session::openReceivedLevel(std::vector<Op> const& snapshot) {
         level->m_sfxIDs = std::string(song[2]);
     }
     m_roomLevel = level;
-    // settings/colors only; objects arrive through the snapshot with their network ids
-    level->m_levelString = ZipUtils::compressString(header + ";", false, 0, 0);
+    std::string full = header + ";";
+    size_t bytes = full.size();
+    for (auto& op : snapshot) if (op.kind == 'A') bytes += op.data.size() + 1;
+    full.reserve(bytes);
+    for (auto& op : snapshot) if (op.kind == 'A') full.append(op.data).push_back(';');
+    level->m_levelString = ZipUtils::compressString(full, false, 0, 0);
+    log::info("Live Collab: level received ({} objects, {} KB)", snapshot.size() - 1, bytes / 1024);
     CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, LevelEditorLayer::scene(level, false)));
 }
 
-// ---------------------------------------------------------------- editor
+// ---------------------------------------------------------------- locks
+//
+// Whatever a player has selected is theirs until they deselect it: the others see a colored outline,
+// cannot select it, and the host refuses their edits to it. The host keeps the table.
 
-void Session::attach(LevelEditorLayer* editor, bool reload) {
-    m_editor = editor;
-    m_editorLeft = false;
-    m_watch = EditorWatch::create();
-    editor->addChild(m_watch);
-    m_roomLevel = editor->m_level;
-    m_byObj.clear();
-    m_byId.clear();
-    m_prevSel.clear();
-    m_dirty.clear();
-    m_lastSettings = currentSettings();
-    if (reload) {
-        // Back from Save and Play: the level GD reloaded is the old version (saved before playing).
-        // The engine wipes it and rebuilds everything from the current room state.
-        m_reloadUntilReset = m_engine->resets() + 1;
-        if (m_role == Role::Host) m_engine->hostReload();
+uint32_t Session::lockOwner(uint64_t id) const {
+    if (m_role == Role::Host) {
+        auto it = m_lockOwner.find(id);
+        return it == m_lockOwner.end() ? 0 : it->second;
+    }
+    for (auto& [who, ids] : m_locks)
+        if (who != myId() && std::binary_search(ids.begin(), ids.end(), id)) return who;
+    return 0;
+}
+
+void Session::setSelection(uint32_t who, std::vector<uint64_t> ids) {
+    for (auto id : m_locks[who]) if (auto it = m_lockOwner.find(id); it != m_lockOwner.end() && it->second == who) m_lockOwner.erase(it);
+    std::vector<uint64_t> granted, denied;
+    bool canEdit = m_players.contains(who) && !m_players[who].viewOnly;
+    for (auto id : ids) {
+        if (!canEdit) break;
+        auto it = m_lockOwner.find(id);
+        if (it != m_lockOwner.end() && it->second != who) denied.push_back(id);
         else {
-            m_engine->clientReload();
-            m_net->send(Net::kHostPeer, msg::Resync, "");
-        }
-        log::info("Live Collab: back in the editor, reloading the room level");
-    } else if (m_role == Role::Host) {
-        for (auto obj : CCArrayExt<GameObject*>(editor->m_objects)) {
-            auto id = m_engine->newId();
-            auto str = serialize(obj);
-            track(obj, id, str);
-            if (validObjectString(str)) m_engine->seed(id, std::move(str));
-        }
-        if (validSettings(m_lastSettings)) m_engine->seed(kSettingsId, m_lastSettings);
-    }
-    m_lastCount = editor->m_objects->count();
-    log::info("Live Collab: editor attached to the room ({} objects)", m_lastCount);
-
-    m_status = CCLabelBMFont::create("", "chatFont.fnt");
-    m_status->setAnchorPoint({0.5f, 1.f});
-    m_status->setScale(0.5f);
-    m_status->setOpacity(200);
-    auto win = CCDirector::get()->getWinSize();
-    m_status->setPosition({win.width / 2, win.height - 34}); // right below the position bar
-    editor->m_editorUI->addChild(m_status, 100);
-    m_statusTimer = 1;
-}
-
-std::string Session::serialize(GameObject* obj) {
-    std::string s = obj->getSaveString(m_editor);
-    while (!s.empty() && (s.back() == ';' || s.back() == '\n')) s.pop_back();
-    return s;
-}
-
-Session::Fingerprint Session::fingerprint(GameObject* o) {
-    auto p = o->getPosition();
-    return {p.x, p.y, o->getRotationX(), o->getRotationY(), o->getScaleX(), o->getScaleY(), o->isFlipX(), o->isFlipY()};
-}
-
-void Session::track(GameObject* obj, uint64_t id, std::string str) {
-    m_byObj[obj] = {id, std::move(str), fingerprint(obj)};
-    m_byId[id] = obj;
-}
-
-void Session::untrack(GameObject* obj) {
-    auto it = m_byObj.find(obj);
-    if (it == m_byObj.end()) return;
-    auto id = it->second.id;
-    m_byObj.erase(it);
-    m_prevSel.erase(obj);
-    m_dirty.erase(obj);
-    m_byId.erase(id); // may free the object: must be last
-}
-
-bool Session::apply(Op const& op) {
-    if (op.kind == 'S') return applySettings(op.data);
-
-    auto it = m_byId.find(op.id);
-    GameObject* old = it != m_byId.end() ? it->second.data() : nullptr;
-
-    if (old) {
-        if (op.kind != 'R' && m_byObj[old].str == op.data) return true;
-        if (old->m_isSelected) m_editor->m_editorUI->deselectObject(old);
-        m_removedRemote.emplace_back(old); // keep the object alive until it is purged from the undo history
-        untrack(old);
-        m_editor->removeObject(old, true);
-        m_lastCount = m_editor->m_objects->count();
-    }
-    if (op.kind == 'R') return true;
-
-    auto created = m_editor->createObjectsFromString(op.data + ";", true, true);
-    if (!created || created->count() == 0) {
-        log::error("Live Collab: GD did not create object {}", op.data.substr(0, 80));
-        return false;
-    }
-    auto obj = static_cast<GameObject*>(created->objectAtIndex(0));
-    track(obj, op.id, serialize(obj));
-    for (unsigned i = 1; i < created->count(); ++i) // string with more than one object: should not happen
-        m_editor->removeObject(static_cast<GameObject*>(created->objectAtIndex(i)), true);
-    m_lastCount = m_editor->m_objects->count();
-    return true;
-}
-
-void Session::clearAll() {
-    m_editor->m_editorUI->deselectAll();
-    // shallow copy: CCArray::createWithArray copies each object (and GameObject is not copyable -> crash)
-    auto all = CCArray::create();
-    all->addObjectsFromArray(m_editor->m_objects);
-    for (auto obj : CCArrayExt<GameObject*>(all)) {
-        untrack(obj);
-        m_editor->removeObject(obj, true);
-    }
-    m_byObj.clear();
-    m_byId.clear();
-    m_lastCount = m_editor->m_objects->count();
-    m_clearUndo = true; // level reloaded: no old undo entry is valid anymore
-}
-
-// Undo/redo of something another player deleted or replaced would make GD remove an object
-// that already left the editor (crash). Drop only the history entries that point to those objects.
-void Session::purgeUndo() {
-    if (m_removedRemote.empty() && !m_clearUndo) return;
-    std::unordered_set<GameObject*> gone;
-    for (auto& o : m_removedRemote) gone.insert(o.data());
-
-    auto refersToGone = [&](UndoObject* u) {
-        if (u->m_objectCopy && gone.contains(u->m_objectCopy->m_object)) return true;
-        if (!u->m_objects) return false;
-        for (auto o : CCArrayExt<CCObject*>(u->m_objects)) {
-            if (auto copy = typeinfo_cast<GameObjectCopy*>(o)) { if (gone.contains(copy->m_object)) return true; }
-            else if (gone.contains(static_cast<GameObject*>(o))) return true;
-        }
-        return false;
-    };
-    for (auto stack : {m_editor->m_undoObjects, m_editor->m_redoObjects}) {
-        if (!stack) continue;
-        if (m_clearUndo) { stack->removeAllObjects(); continue; }
-        for (int i = int(stack->count()) - 1; i >= 0; --i)
-            if (refersToGone(static_cast<UndoObject*>(stack->objectAtIndex(i)))) stack->removeObjectAtIndex(i);
-    }
-    m_removedRemote.clear();
-    m_clearUndo = false;
-    m_editor->m_editorUI->updateButtons(); // undo/redo buttons reflect the new history
-}
-
-// ---------------------------------------------------------------- level settings
-//
-// Mode, speed, mini, dual, platformer, music, colors, background/ground, guidelines... everything in
-// the level header (LevelSettingsObject) + the song (GJGameLevel). Travels as an 'S' op in the same queue.
-
-std::string Session::currentSettings() {
-    auto lvl = m_editor->m_level;
-    return stripVolatile(m_editor->m_levelSettings->getSaveString()) + "\t" + std::to_string(lvl->m_songID) + "," +
-           std::to_string(lvl->m_audioTrack) + "\t" + lvl->m_songIDs + "\t" + lvl->m_sfxIDs;
-}
-
-bool Session::applySettings(std::string const& data) {
-    auto parts = split(data, '\t');
-    if (parts.size() != 4) return false;
-    std::string header(parts[0]);
-    auto fresh = LevelSettingsObject::objectFromString(header);
-    if (!fresh) return false;
-    auto cur = m_editor->m_levelSettings;
-
-#define LC_COPY(field) cur->field = fresh->field
-    LC_COPY(m_startMode); LC_COPY(m_startSpeed); LC_COPY(m_startMini); LC_COPY(m_startDual);
-    LC_COPY(m_mirrorMode); LC_COPY(m_rotateGameplay); LC_COPY(m_twoPlayerMode); LC_COPY(m_platformerMode);
-    LC_COPY(m_songOffset); LC_COPY(m_fadeIn); LC_COPY(m_fadeOut);
-    LC_COPY(m_backgroundIndex); LC_COPY(m_groundIndex); LC_COPY(m_fontIndex); LC_COPY(m_middleGroundIndex);
-    LC_COPY(m_groundLineIndex); LC_COPY(m_startsWithStartPos); LC_COPY(m_isFlipped); LC_COPY(m_reverseGameplay);
-    LC_COPY(m_targetOrder); LC_COPY(m_targetChannel); LC_COPY(m_propertykA23); LC_COPY(m_propertykA24);
-    LC_COPY(m_noTimePenalty); LC_COPY(m_propertykA44); LC_COPY(m_resetCamera); LC_COPY(m_spawnGroup);
-    LC_COPY(m_allowMultiRotation); LC_COPY(m_enablePlayerSqueeze); LC_COPY(m_fixGravityBug);
-    LC_COPY(m_fixNegativeScale); LC_COPY(m_fixRobotJump); LC_COPY(m_dynamicLevelHeight); LC_COPY(m_sortGroups);
-    LC_COPY(m_fixRadiusCollision); LC_COPY(m_enable22Changes); LC_COPY(m_showEditorTime);
-    LC_COPY(m_showEditorTimeCopies); LC_COPY(m_allowStaticRotate); LC_COPY(m_reverseSync);
-    LC_COPY(m_decreaseBoostSlide); LC_COPY(m_enableImpulseFix); LC_COPY(m_freeMode); LC_COPY(m_disableStartPos);
-    LC_COPY(m_player2SpawnGroup); LC_COPY(m_spawnGroupID); LC_COPY(m_yVelocity); LC_COPY(m_startPosName);
-    LC_COPY(m_namedGroups); LC_COPY(m_namedGroupsOrder);
-#undef LC_COPY
-    if (cur->m_guidelineString != fresh->m_guidelineString) {
-        cur->m_guidelineString = fresh->m_guidelineString;
-        cur->m_guidelinesUpdated = true;
-    }
-
-    // Colors: each kS38 channel ("key_value_..." separated by '|', key 6 = channel). They live in the
-    // level settings' effectManager (the one GD's color screen edits and that gets saved);
-    // levelSettingsUpdated() pushes them to what the editor shows.
-    if (cur->m_effectManager) {
-        for (auto seg : split(headerValue(header, "kS38"), '|')) {
-            auto kv = split(seg, '_');
-            int channel = 0;
-            for (size_t i = 0; i + 1 < kv.size(); i += 2)
-                if (kv[i] == "6") parseNum(kv[i + 1], channel);
-            if (channel <= 0) continue;
-            if (auto action = cur->m_effectManager->getColorAction(channel)) action->setupFromString(std::string(seg));
+            m_lockOwner[id] = who;
+            granted.push_back(id);
         }
     }
-
-    auto lvl = m_editor->m_level;
-    auto ids = split(parts[1], ',');
-    int songID = 0, track = 0;
-    if (ids.size() == 2 && parseNum(ids[0], songID) && parseNum(ids[1], track)) {
-        lvl->m_songID = songID;
-        lvl->m_audioTrack = track;
+    std::sort(granted.begin(), granted.end());
+    auto relay = std::to_string(who) + (granted.empty() ? "" : " " + encodeIds(granted));
+    if (granted.empty()) m_locks.erase(who);
+    else m_locks[who] = std::move(granted);
+    for (auto& [id, c] : m_clients) if (id != who) m_net->send(c.peer, msg::Select, relay);
+    if (!denied.empty() && who != SyncEngine::kHostId) {
+        if (auto c = m_clients.find(who); c != m_clients.end()) m_net->send(c->second.peer, msg::Denied, encodeIds(denied));
     }
-    lvl->m_songIDs = std::string(parts[2]);
-    lvl->m_sfxIDs = std::string(parts[3]);
-
-    m_editor->levelSettingsUpdated(); // the editor rebuilds background, ground, start mode etc.
-    m_editor->updateLevelColors();
-    m_lastSettings = currentSettings(); // local serialization of what arrived: do not resend it as my own edit
-    return true;
 }
 
-void Session::checkSettings(std::vector<Op>& ops) {
-    auto s = currentSettings();
-    if (s == m_lastSettings) return;
-    m_lastSettings = s;
-    if (validSettings(s)) ops.push_back({'S', kSettingsId, std::move(s)});
+void Session::releaseLocks(uint32_t who) {
+    if (m_role == Role::Host) setSelection(who, {});
+    else m_locks.erase(who);
 }
 
-// ---------------------------------------------------------------- local edit detection
-//
-// No per-tool editor hooks: compare the game state with the last known state.
-//  - count changed         -> pointer diff (created/deleted/pasted/undone)
-//  - selection moved       -> cheap fingerprint (position/rotation/scale) every frame
-//  - left the selection    -> compare the string (catches edits made in popups)
-//  - round-robin           -> check a few objects per frame: catches any forgotten path
-//  - settings              -> compare the level header twice per second
-
-void Session::scanLocal(float dt) {
-    std::vector<Op> ops;
-    auto ui = m_editor->m_editorUI;
-    unsigned n = m_editor->m_objects->count();
-    if (n != m_lastCount || m_fullScan) {
-        diffPointers(ops);
-        m_lastCount = n;
-    }
-
-    std::unordered_set<GameObject*> sel;
-    if (ui->m_selectedObject) sel.insert(ui->m_selectedObject);
-    for (auto o : CCArrayExt<GameObject*>(ui->m_selectedObjects)) sel.insert(o);
-    for (auto o : m_prevSel) if (!sel.contains(o)) m_dirty.insert(o);
-    for (auto o : sel) {
-        auto it = m_byObj.find(o);
-        if (it != m_byObj.end() && fingerprint(o) != it->second.fp) m_dirty.insert(o);
-    }
-    if ((m_selTimer += dt) >= 0.25f) { // edit popups do not change the fingerprint
-        m_selTimer = 0;
-        if (sel.size() <= 300) m_dirty.insert(sel.begin(), sel.end());
-    }
-    m_prevSel = std::move(sel);
-
-    // idle: send right away; dragging: at most 20x/s (4x/s for huge selections)
-    m_flushTimer += dt;
-    if (!m_dirty.empty() && m_flushTimer >= (m_dirty.size() > 300 ? 0.25f : 0.05f)) {
-        m_flushTimer = 0;
-        for (auto o : m_dirty) {
-            auto it = m_byObj.find(o);
-            if (it != m_byObj.end()) check(o, it->second, ops);
+void Session::sendMySelection(bool force) {
+    if (!m_editor || viewOnly() || (m_role == Role::Client && (!m_net || m_reconnecting || !m_welcomed))) return;
+    auto ids = selectedIds();
+    // objects someone else holds: deselect right away (no round trip)
+    std::vector<uint64_t> mine;
+    uint32_t blocker = 0;
+    for (auto id : ids) {
+        if (auto owner = lockOwner(id); owner && owner != myId()) {
+            blocker = owner;
+            if (auto it = m_byId.find(id); it != m_byId.end()) m_editor->m_editorUI->deselectObject(it->second);
+            continue;
         }
-        m_dirty.clear();
+        mine.push_back(id);
     }
+    if (blocker && nowMs() - m_lastDeniedNotice > 3000) {
+        m_lastDeniedNotice = nowMs();
+        notify(nameOf(blocker) + " is editing that object");
+    }
+    if (mine == m_sentSelection) return;
+    if (!force && nowMs() - m_lastSelSend < 100) return;
+    m_lastSelSend = nowMs();
+    m_sentSelection = mine;
+    if (m_role == Role::Host) setSelection(SyncEngine::kHostId, std::move(mine));
+    else m_net->send(Net::kHostPeer, msg::Select, encodeIds(mine));
+}
 
-    auto objs = m_editor->m_objects;
-    if (n > 0) {
-        size_t budget = std::min<size_t>(m_fullScan ? kFullScanBudget : kRoundRobin, n);
-        for (size_t i = 0; i < budget; ++i) {
-            if (++m_rr >= n) { m_rr = 0; m_fullScan = false; }
-            auto o = static_cast<GameObject*>(objs->objectAtIndex(m_rr));
-            auto it = m_byObj.find(o);
-            if (it != m_byObj.end()) check(o, it->second, ops);
+// ---------------------------------------------------------------- chat / history
+
+std::string Session::nameOf(uint32_t id) const {
+    auto it = m_players.find(id);
+    return it != m_players.end() ? it->second.name : id == SyncEngine::kHostId ? std::string("host") : std::string("someone");
+}
+
+void Session::sendChat(std::string const& raw) {
+    auto text = sanitizeChat(raw);
+    if (text.empty() || !active()) return;
+    if (m_role == Role::Host) {
+        addChat(SyncEngine::kHostId, text);
+        for (auto& [id, c] : m_clients) m_net->send(c.peer, msg::Chat, "1 " + text);
+        return;
+    }
+    if (!m_net || m_reconnecting || !m_welcomed) return notify("Not connected to the room right now");
+    m_net->send(Net::kHostPeer, msg::Chat, text);
+    addChat(myId(), text);
+}
+
+void Session::addChat(uint32_t from, std::string text) {
+    ChatLine line{from, nameOf(from), std::move(text), nowMs()};
+    if (from != myId()) {
+        ++m_unread;
+        if (!m_editor) notify(line.name + ": " + line.text);
+    }
+    if (m_editor) showChatLine(line);
+    m_chat.push_back(std::move(line));
+    while (m_chat.size() > 100) m_chat.pop_front();
+}
+
+void Session::addEvent(uint32_t who, std::string verb, int count) {
+    auto now = nowMs();
+    // counted actions of the same player in the last ~20 s become one line ("Ana created 40 objects")
+    if (verb.find("{}") != std::string::npos) {
+        int looked = 0;
+        for (auto it = m_history.rbegin(); it != m_history.rend() && looked < 10 && now - it->time < 20000; ++it, ++looked) {
+            if (it->who != who || it->verb != verb) continue;
+            Event merged = *it;
+            merged.count += count;
+            merged.time = now;
+            m_history.erase(std::next(it).base());
+            m_history.push_back(std::move(merged));
+            return;
         }
-    } else {
-        m_fullScan = false;
     }
-
-    if ((m_settingsTimer += dt) >= kSettingsInterval) {
-        m_settingsTimer = 0;
-        checkSettings(ops);
-    }
-
-    m_engine->localOps(std::move(ops));
+    m_history.push_back({who, nameOf(who), std::move(verb), count, now});
+    while (m_history.size() > 200) m_history.pop_front();
 }
 
-// Everything at once (before leaving the editor to play)
-void Session::flushLocal() {
-    if (m_reloadUntilReset || !m_engine->idle()) return; // level being rebuilt: nothing local to send
-    std::vector<Op> ops;
-    diffPointers(ops);
-    for (auto& [obj, tr] : m_byObj) check(obj, tr, ops);
-    checkSettings(ops);
-    m_engine->localOps(std::move(ops));
-}
-
-void Session::diffPointers(std::vector<Op>& ops) {
-    std::unordered_set<GameObject*> current;
-    current.reserve(m_editor->m_objects->count());
-    for (auto o : CCArrayExt<GameObject*>(m_editor->m_objects)) {
-        current.insert(o);
-        if (m_byObj.contains(o)) continue;
-        auto id = m_engine->newId();
-        auto str = serialize(o);
-        if (validObjectString(str)) ops.push_back({'A', id, str});
-        else log::warn("Live Collab: ignored unsyncable object: {}", str.substr(0, 80));
-        track(o, id, std::move(str));
+void Session::recordOps(uint32_t origin, std::string_view encoded) {
+    int added = 0, removed = 0, edited = 0;
+    for (auto line : split(encoded, '\n')) {
+        if (line.size() < 3) continue;
+        switch (line[0]) {
+        case 'A': ++added; break;
+        case 'R': ++removed; break;
+        case 'M': ++edited; break;
+        case 'S': {
+            auto sp = line.find(' ', 2);
+            if (sp == std::string_view::npos) break;
+            auto data = line.substr(sp + 1);
+            if (!m_historySettings.empty() && data != m_historySettings) addEvent(origin, settingsChange(m_historySettings, data));
+            m_historySettings = std::string(data);
+            break;
+        }
+        }
     }
-    std::vector<GameObject*> gone;
-    for (auto& [o, tr] : m_byObj) if (!current.contains(o)) gone.push_back(o);
-    for (auto o : gone) {
-        ops.push_back({'R', m_byObj[o].id, {}});
-        untrack(o);
-    }
-}
-
-void Session::check(GameObject* obj, Tracked& tr, std::vector<Op>& ops) {
-    tr.fp = fingerprint(obj);
-    auto s = serialize(obj);
-    if (s == tr.str) return;
-    tr.str = s;
-    if (validObjectString(s)) ops.push_back({'M', tr.id, std::move(s)});
-}
-
-// ---------------------------------------------------------------- presence
-
-void Session::setCursor(uint32_t id, float x, float y) {
-    if (!m_editor || id == myId()) return;
-    auto& c = m_cursors[id];
-    if (!c.label) {
-        auto name = m_players.contains(id) ? m_players[id].name : std::string("?");
-        c.label = CCLabelBMFont::create(("> " + name).c_str(), "chatFont.fnt");
-        c.label->setColor(colorFor(id));
-        c.label->setAnchorPoint({0.f, 0.5f});
-        c.label->setPosition({x, y});
-        m_editor->m_objectLayer->addChild(c.label, 9999);
-    }
-    c.label->setVisible(true);
-    c.target = CCPoint(x, y);
-}
-
-void Session::updateCursors(float dt) {
-    auto layer = m_editor->m_objectLayer;
-    float zoom = layer->getScale();
-    float k = std::min(1.f, dt * 18.f); // smooth between packets (15/s)
-    for (auto& [id, c] : m_cursors) {
-        auto p = c.label->getPosition();
-        c.label->setPosition(p + (c.target - p) * k);
-        c.label->setScale(0.7f / (zoom > 0.01f ? zoom : 1.f));
-    }
-
-    if ((m_cursorTimer += dt) < 1.f / 15.f) return;
-    m_cursorTimer = 0;
-    auto pos = layer->convertToNodeSpace(getMousePos());
-    if (pos.getDistance(m_lastSentCursor) < 2.f) return;
-    m_lastSentCursor = pos;
-    auto text = std::to_string(static_cast<int>(pos.x)) + " " + std::to_string(static_cast<int>(pos.y));
-    if (m_role == Role::Client) m_net->send(Net::kHostPeer, msg::Cursor, text);
-    else for (auto& [id, peer] : m_clientToPeer) m_net->send(peer, msg::Cursor, "1 " + text);
-}
-
-// ---- ghosts: whoever is playing (playtest or Save and Play) shows up for the others
-
-void Session::setGhost(uint32_t id, std::vector<int> const& v) {
-    if (!m_editor || id == myId()) return;
-    auto& g = m_ghosts[id];
-    if (!g.node) {
-        auto gm = GameManager::get();
-        g.node = SimplePlayer::create(std::clamp(v[3], 1, 999));
-        g.node->setColors(gm->colorForIdx(std::clamp(v[4], 0, 200)), gm->colorForIdx(std::clamp(v[5], 0, 200)));
-        g.node->setPosition({float(v[0]), float(v[1])});
-        auto name = CCLabelBMFont::create(m_players.contains(id) ? m_players[id].name.c_str() : "?", "chatFont.fnt");
-        name->setColor(colorFor(id));
-        name->setScale(0.6f);
-        name->setPosition({0, 26});
-        g.node->addChild(name);
-        m_editor->m_objectLayer->addChild(g.node, 9998);
-    }
-    g.target = CCPoint(float(v[0]), float(v[1]));
-    g.rotation = float(v[2]);
-    g.age = 0;
-}
-
-void Session::updateGhosts(float dt) {
-    for (auto& [id, g] : m_ghosts) {
-        g.age += dt;
-        g.node->setVisible(g.age < 0.4f); // stopped playing -> hide
-        auto p = g.node->getPosition();
-        // big jump (died/restarted): teleport instead of sliding
-        g.node->setPosition(p.getDistance(g.target) > 300 ? g.target : p + (g.target - p) * std::min(1.f, dt * 20.f));
-        g.node->setRotation(g.rotation);
-    }
-    if (m_editor->m_playbackMode == PlaybackMode::Playing) sendGhost(m_editor->m_player1, dt);
-}
-
-void Session::sendGhost(PlayerObject* player, float dt) {
-    if (!player || !m_net) return;
-    if ((m_ghostTimer += dt) < 1.f / 20.f) return;
-    m_ghostTimer = 0;
-    auto gm = GameManager::get();
-    auto text = fmt::format("{} {} {} {} {} {}", int(player->getPositionX()), int(player->getPositionY()),
-                            int(player->getRotation()), gm->getPlayerFrame(), gm->getPlayerColor(), gm->getPlayerColor2());
-    if (m_role == Role::Client) m_net->send(Net::kHostPeer, msg::Ghost, text);
-    else for (auto& [cid, peer] : m_clientToPeer) m_net->send(peer, msg::Ghost, "1 " + text);
-}
-
-void Session::updateStatus(float dt) {
-    if (!m_status || (m_statusTimer += dt) < 0.5f) return;
-    m_statusTimer = 0;
-    std::string text = fmt::format("Collab: {} online", m_players.size());
-    if (m_engine->queued() > 20) {
-        text += fmt::format("  |  syncing {}", m_engine->queued());
-        if (m_editor->m_playbackMode != PlaybackMode::Not) text += " (applies when the test stops)";
-    }
-    m_status->setString(text.c_str());
+    if (added) addEvent(origin, "created {} objects", added);
+    if (removed) addEvent(origin, "deleted {} objects", removed);
+    if (edited) addEvent(origin, "edited {} objects", edited);
 }

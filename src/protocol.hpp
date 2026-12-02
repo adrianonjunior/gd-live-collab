@@ -3,6 +3,7 @@
 // TCP frame: [u32 length LE][1 byte type][payload]
 // Ops (one per line):  "A <hex id> <object>"  "M <hex id> <object>"  "R <hex id>"  "S 1 <settings>"
 #pragma once
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <string>
@@ -11,24 +12,33 @@
 
 namespace lc {
 
-constexpr uint32_t kProtoVersion = 3; // 3: live settings, status/ping, play without leaving the room
+// 3: live settings, status/ping, play without leaving the room
+// 4: chunked snapshot, chat, object locks, view-only/kick, group slots, reconnect
+constexpr uint32_t kProtoVersion = 4;
 constexpr size_t kMaxFrame = 32 * 1024 * 1024;
 constexpr size_t kMaxObjectString = 64 * 1024;
+constexpr size_t kSnapshotChunk = 2 * 1024 * 1024; // raw bytes of ops per snapshot message (before compression)
+constexpr size_t kMaxChat = 200;
+constexpr size_t kMaxLocks = 1000; // objects one player can lock at once (bigger selections lock the first ones)
 constexpr int kMaxPlayers = 5;
 
 namespace msg {
-    constexpr char Hello = 'H';    // C->S  "proto\nname\npassword"
-    constexpr char Welcome = 'W';  // S->C  "myId"
-    constexpr char Reject = 'J';   // S->C  reason
-    constexpr char Snapshot = 'L'; // S->C  ops (S + A): the whole level
-    constexpr char Ops = 'O';      // C->S ops | S->C "origin\n" + ops
+    constexpr char Hello = 'H';    // C->S  "proto\nname\npassword\nrejoin token (hex, empty = new)"
+    constexpr char Welcome = 'W';  // S->C  "myId slot token"
+    constexpr char Reject = 'J';   // S->C  reason (refused, kicked or room closed: never reconnect after it)
+    constexpr char Snapshot = 'L'; // S->C  first chunk of the whole level: "last(0/1)" + compressed ops (S first, then A)
+    constexpr char SnapshotMore = 'N'; // S->C  next chunks, same format
+    constexpr char Ops = 'O';      // C->S ops | S->C "origin\n" + ops (origin 0 = correction for the sender)
     constexpr char Hash = 'X';     // S->C  "hash"
     constexpr char Resync = 'Q';   // C->S  (empty)
-    constexpr char Peers = 'P';    // S->C  "id state ping name\n..."
+    constexpr char Peers = 'P';    // S->C  "id state ping slot flags name\n..." (flags: v = view only)
     constexpr char Cursor = 'C';   // C->S "x y" | S->C "id x y"
     constexpr char Ghost = 'G';    // C->S "x y rot icon color1 color2" | S->C "id ..." (while playing)
     constexpr char State = 'T';    // C->S state: E editing, T testing (playtest), J playing (Save and Play)
     constexpr char Ping = 'Z';     // S->C "ms" | C->S echo of the same value
+    constexpr char Chat = 'K';     // C->S "text" | S->C "id text"
+    constexpr char Select = 'S';   // C->S "hexid hexid ..." my selection | S->C "id hexid ..." locks someone holds
+    constexpr char Denied = 'D';   // S->C "hexid ..." objects you selected that someone else holds
 }
 
 // Level settings (mode, speed, mini, music, colors...) travel as an "object" with a fixed id:
@@ -147,6 +157,57 @@ inline bool decodeOps(std::string_view text, std::vector<Op>& out) {
 }
 
 inline uint32_t creatorOf(uint64_t id) { return static_cast<uint32_t>(id >> 32); }
+
+// Splits encoded ops into pieces of about `max` bytes, only at line ends. Always at least one piece.
+inline std::vector<std::string_view> splitChunks(std::string_view all, size_t max) {
+    std::vector<std::string_view> out;
+    size_t pos = 0;
+    do {
+        size_t end = std::min(all.size(), pos + max);
+        if (end < all.size()) {
+            auto nl = all.find('\n', end);
+            end = nl == std::string_view::npos ? all.size() : nl + 1;
+        }
+        out.push_back(all.substr(pos, end - pos));
+        pos = end;
+    } while (pos < all.size());
+    return out;
+}
+
+// "hex hex ..." object ids (selection / locks); false on anything malformed
+inline bool parseIds(std::string_view s, std::vector<uint64_t>& out, size_t max) {
+    out.clear();
+    if (s.empty()) return true;
+    for (auto part : split(s, ' ')) {
+        uint64_t id;
+        if (!parseNum(part, id, 16) || id == 0 || out.size() >= max) return false;
+        out.push_back(id);
+    }
+    return true;
+}
+
+inline std::string encodeIds(std::vector<uint64_t> const& ids) {
+    std::string out;
+    char buf[32];
+    for (auto id : ids) {
+        if (!out.empty()) out += ' ';
+        auto [p, ec] = std::to_chars(buf, buf + sizeof buf, id, 16);
+        out.append(buf, p);
+    }
+    return out;
+}
+
+// Chat line: printable ASCII only (GD's chat font), trimmed, at most kMaxChat characters.
+inline std::string sanitizeChat(std::string_view s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (out.size() >= kMaxChat) break;
+        if (c >= 0x20 && c <= 0x7e) out += static_cast<char>(c);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    size_t start = out.find_first_not_of(' ');
+    return start == std::string::npos ? std::string() : out.substr(start);
+}
 
 // Display name: up to 20 printable characters, never breaking the protocol.
 inline std::string sanitizeName(std::string_view s) {

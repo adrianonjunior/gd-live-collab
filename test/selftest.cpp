@@ -41,6 +41,32 @@ static void testProtocol() {
     CHECK(!decodeOps("S 1 kA2,1\t1,0\n", st));        // missing fields
     CHECK(!decodeOps("S 1 kA2;1\t1,0\t\t\n", st));    // ';' would break the level
     CHECK(validObjectString("1,914,2,10,31,ol\xc3\xa1")); // UTF-8 text
+    // snapshot chunks: only at line ends, nothing lost, at least one chunk
+    std::string many;
+    for (int i = 0; i < 500; ++i) appendOp(many, {'A', uint64_t(i + 1), "1,1,2," + std::to_string(i)});
+    for (size_t max : {1, 7, 100, 4096, 1 << 20}) {
+        std::string joined;
+        for (auto c : splitChunks(many, max)) { CHECK(!c.empty() && c.back() == '\n'); joined += c; }
+        CHECK(joined == many);
+    }
+    CHECK(splitChunks("", 10).size() == 1);
+    std::vector<uint64_t> ids;
+    CHECK(parseIds("1a 2b ff", ids, 10) && ids.size() == 3 && ids[2] == 0xff && encodeIds(ids) == "1a 2b ff");
+    CHECK(!parseIds("1a zz", ids, 10) && !parseIds("1 2 3", ids, 2) && !parseIds("0", ids, 5) && parseIds("", ids, 5));
+    CHECK(sanitizeChat("  hi\n there \x01 ") == "hi there" && sanitizeChat(std::string(500, 'a')).size() == kMaxChat);
+    // a giant paste never becomes a message bigger than the limit
+    {
+        std::vector<std::string> sent;
+        SyncEngine big([&](uint32_t, char, std::string p) { sent.push_back(std::move(p)); });
+        big.startClient(2);
+        std::vector<Op> paste;
+        for (int i = 0; i < 200000; ++i) paste.push_back({'A', big.newId(), "1,1,2," + std::to_string(i) + ",3,15,57,1.2.3.4.5.6.7.8.9.10"});
+        big.localOps(paste);
+        size_t total = 0;
+        std::vector<Op> back;
+        for (auto& m : sent) { CHECK(m.size() <= kSnapshotChunk + kMaxObjectString); CHECK(decodeOps(m, back)); total += 1; }
+        CHECK(sent.size() > 1 && back.size() == paste.size() && back.back().id == paste.back().id);
+    }
     std::vector<int> ints;
     CHECK(parseInts("10 -20 90 1 3 4", ints, 6) && ints[1] == -20);
     CHECK(!parseInts("10 20 x", ints, 3) && !parseInts("1 2", ints, 3) && !parseInts("", ints, 0));
@@ -98,7 +124,7 @@ struct FakeWorld : World {
         if (op.kind == 'R') objs.erase(op.id); else objs[op.id] = op.data;
         return true;
     }
-    void clearAll() override { objs.clear(); }
+    void beginRebuild() override { objs.clear(); }
     size_t count() const override { return objs.size() - objs.contains(kSettingsId); } // settings do not count
 };
 
@@ -120,11 +146,19 @@ static void deliverToClient(Node& c, char type, std::string const& data) {
         c.eng->hostOps(origin, std::move(ops));
     } else if (type == msg::Hash) {
         c.eng->hostHash(std::stoull(data));
-    } else if (type == msg::Snapshot) {
+    } else if (type == msg::Snapshot || type == msg::SnapshotMore) {
         std::vector<Op> ops;
-        CHECK(decodeOps(data, ops));
-        c.eng->hostSnapshot(std::move(ops));
+        CHECK(decodeOps(std::string_view(data).substr(1), ops));
+        c.eng->hostSnapshot(std::move(ops), type == msg::Snapshot, data[0] == '1');
     }
+}
+
+// The snapshot travels in chunks of random size, like the real one (minus compression)
+static void pushSnapshot(Node& c, SyncEngine& host, std::mt19937& rng) {
+    auto all = host.snapshotOps();
+    auto chunks = splitChunks(all, 1 + rng() % 400);
+    for (size_t i = 0; i < chunks.size(); ++i)
+        c.fromHost.q.push_back({i == 0 ? msg::Snapshot : msg::SnapshotMore, (i + 1 == chunks.size() ? "1" : "0") + std::string(chunks[i])});
 }
 
 static void testConvergence(uint32_t seed) {
@@ -138,6 +172,9 @@ static void testConvergence(uint32_t seed) {
             if (to == 0 || to == uint32_t(i + 2)) clients[i].fromHost.q.push_back({type, p});
     });
     host.eng->startHost();
+    // simulated locks / view-only: the host refuses some edits, which changes over time
+    int epoch = 0;
+    host.eng->setAllow([&](uint32_t client, Op const& op) { return (op.id + client + epoch) % 7 != 0; });
     for (int i = 0; i < 20; ++i) { // host's initial level
         auto id = host.eng->newId();
         host.world.objs[id] = "1,1,2," + std::to_string(i);
@@ -147,7 +184,7 @@ static void testConvergence(uint32_t seed) {
         auto& c = clients[i];
         c.eng = std::make_unique<SyncEngine>([&c](uint32_t, char type, std::string p) { c.toHost.q.push_back({type, p}); });
         c.eng->startClient(i + 2);
-        c.fromHost.q.push_back({msg::Snapshot, host.eng->snapshotOps()});
+        pushSnapshot(c, *host.eng, rng);
     }
 
     auto randomEdit = [&](Node& n) {
@@ -181,7 +218,7 @@ static void testConvergence(uint32_t seed) {
                     std::vector<Op> ops; CHECK(decodeOps(p, ops));
                     host.eng->clientOps(i + 2, std::move(ops));
                 } else if (type == msg::Resync) {
-                    c.fromHost.q.push_back({msg::Snapshot, host.eng->snapshotOps()});
+                    pushSnapshot(c, *host.eng, rng);
                 }
             }
             size_t down = random ? rng() % 3 : c.fromHost.q.size();
@@ -213,6 +250,7 @@ static void testConvergence(uint32_t seed) {
         tickAway();
         int who = rng() % (kClients + 1);
         if (who == kClients) randomEdit(host); else randomEdit(clients[who]);
+        if (step % 100 == 0) ++epoch;
         if (step % 50 == 0) for (auto& c : clients) c.fromHost.q.push_back({msg::Hash, std::to_string(host.eng->hash())});
         if (step == 1500) clients[0].world.failNext = true; // simulates the game failing to apply -> resync
         if (step == 2500) clients[1].world.objs.clear();     // corrupted state -> hash catches it

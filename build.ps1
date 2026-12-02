@@ -29,7 +29,7 @@ Write-Host "OK: $PSScriptRoot\livecollab.editor.geode"
 if (-not $Test) {
     # package for friends: .geode + installer + readme
     Copy-Item "$PSScriptRoot\livecollab.editor.geode" "$PSScriptRoot\dist\" -Force
-    $zip = "$PSScriptRoot\LiveCollab-v1.2.1.zip"
+    $zip = "$PSScriptRoot\LiveCollab-v1.3.0.zip"
     Compress-Archive -Path "$PSScriptRoot\dist\*" -DestinationPath $zip -Force
     Write-Host "Package: $zip"
 }

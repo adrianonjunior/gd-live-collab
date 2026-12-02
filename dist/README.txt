@@ -42,8 +42,21 @@ USING IT
   - Level settings sync instantly too: game mode, speed, mini, dual,
     platformer, song, colors, background/ground, guidelines and the rest of
     "Level Settings"
-  - ONLINE PLAYERS: Pause > Collab (or Create > Collab) shows who is in the
-    room, whether they are editing, testing or playing, and everyone's ping
+  - THE ROOM WINDOW: Pause > Collab (or Create > Collab) has three tabs:
+      Players  who is in the room, editing / testing / playing, ping.
+               "Go" moves your camera to where that player is working.
+               The host also gets "View" (that player can only watch) and
+               "Kick" (remove from the room).
+      Chat     talk to the room; new messages also pop up over the editor.
+      History  what happened: "Ana created 40 objects", "Leo changed the
+               song", joins and leaves.
+  - LOCKS: what someone has selected gets an outline in their color and
+    nobody else can grab it, so two people never edit the same object.
+  - NEXT FREE GROUP gives each player different numbers, so two friends
+    never get the same group at the same time.
+  - CONNECTION DROPPED? You get back into the room by yourself (for up to a
+    minute) and the edits you made meanwhile are kept.
+  - Big levels work: tested with 400 thousand objects.
   - PLAY TOGETHER: everyone can playtest at the same time. Whoever is playing
     shows up for the others as a "ghost" (their icon with their name above).
     What others edit during your test is applied when you stop.
@@ -60,8 +73,6 @@ KNOWN LIMITS
     are the host, it closes the room).
   - In a room GD keeps running even when minimized (on purpose: if the host
     paused, the whole room would freeze). Leave the room to restore pausing.
-  - Two players changing the SAME object at the same time: the last edit wins.
-  - Two players asking for the "next free group" at the same instant can get
-    the same group number; double-check groups if that happens.
+  - Selecting more than 1000 objects at once only locks the first 1000.
 
 PROBLEMS?  https://github.com/adrianonjunior/gd-live-collab/issues

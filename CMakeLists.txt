@@ -3,7 +3,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(LiveCollab VERSION 1.2.1)
+project(LiveCollab VERSION 1.3.0)
 
 file(GLOB SOURCES CONFIGURE_DEPENDS src/*.cpp)
 option(LIVECOLLAB_TEST "Include the automated test mode (bots)" OFF)

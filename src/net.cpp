@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <random>
 #include <utility>
 
 using namespace lc;
@@ -32,6 +33,29 @@ void tune(SOCKET s) {
 std::string wsaError(char const* what) {
     return std::string(what) + " (error " + std::to_string(WSAGetLastError()) + ")";
 }
+
+int64_t steadyMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// test mode: artificial lag (0 = off, the normal path)
+std::atomic<int> g_testLag{0}, g_testJitter{0};
+}
+
+void Net::setTestConditions(int lagMs, int jitterMs) {
+    g_testLag = std::max(0, lagMs);
+    g_testJitter = std::max(0, jitterMs);
+}
+
+// moves the delayed frames that are due into the send buffers (keeps their order); caller holds the mutex
+void Net::releaseDelayed(int64_t now, int64_t& nextDue) {
+    for (auto& [id, p] : m_peers) {
+        size_t n = 0;
+        while (n < p.delayed.size() && p.delayed[n].first <= now) p.out += p.delayed[n++].second;
+        p.delayed.erase(p.delayed.begin(), p.delayed.begin() + n);
+        if (!p.delayed.empty()) nextDue = std::min(nextDue, p.delayed.front().first);
+    }
 }
 
 void Net::openWake() {
@@ -129,12 +153,18 @@ void Net::run() {
     std::vector<char> buf(256 * 1024);
 
     while (!m_stop) {
+        if (m_frozen) { // test: a link that died silently
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
         fd_set r, w;
         FD_ZERO(&r); FD_ZERO(&w);
         int count = 0;
+        int64_t nextDue = INT64_MAX;
         {
             std::lock_guard lock(m_mutex);
             if (m_isClient && m_peers.empty()) return; // client without a connection: done
+            releaseDelayed(steadyMs(), nextDue);
             FD_SET(static_cast<SOCKET>(m_wake), &r);
             if (m_listen != kInvalid) { FD_SET(static_cast<SOCKET>(m_listen), &r); ++count; }
             for (auto& [id, p] : m_peers) {
@@ -144,7 +174,9 @@ void Net::run() {
                 ++count;
             }
         }
-        timeval tv{0, 100000}; // just a safety cap: data and wake() wake it up immediately
+        // just a safety cap: data and wake() wake it up immediately (test lag: until the next frame is due)
+        int64_t waitMs = nextDue == INT64_MAX ? 100 : std::clamp<int64_t>(nextDue - steadyMs(), 0, 100);
+        timeval tv{0, long(waitMs * 1000)};
         if (select(0, &r, &w, nullptr, &tv) == SOCKET_ERROR) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             continue;
@@ -178,7 +210,7 @@ void Net::run() {
                     int n = recv(s, buf.data(), static_cast<int>(buf.size()), 0);
                     if (n == 0) { toDrop.push_back({id, "Connection closed"}); continue; }
                     if (n < 0) {
-                        if (WSAGetLastError() != WSAEWOULDBLOCK) { toDrop.push_back({id, "Connection lost"}); continue; }
+                        if (int e = WSAGetLastError(); e != WSAEWOULDBLOCK) { toDrop.push_back({id, "Connection lost (error " + std::to_string(e) + ")"}); continue; }
                     } else {
                         p.in.append(buf.data(), n);
                     }
@@ -199,7 +231,7 @@ void Net::run() {
                 if (!p.out.empty() && FD_ISSET(s, &w)) {
                     int n = ::send(s, p.out.data(), static_cast<int>(std::min<size_t>(p.out.size(), 1 << 20)), 0);
                     if (n > 0) p.out.erase(0, n);
-                    else if (WSAGetLastError() != WSAEWOULDBLOCK) { toDrop.push_back({id, "Connection lost"}); continue; }
+                    else if (int e = WSAGetLastError(); e != WSAEWOULDBLOCK) { toDrop.push_back({id, "Connection lost (error " + std::to_string(e) + ")"}); continue; }
                 }
                 if (p.closing && p.out.empty()) toDrop.push_back({id, "Disconnected"});
             }
@@ -233,11 +265,30 @@ void Net::send(int peer, char type, std::string_view payload) {
         if (it == m_peers.end() || it->second.closing) return;
         auto& out = it->second.out;
         if (out.size() + len > kMaxOutBuffer) { it->second.closing = true; out.clear(); return; }
-        out.append(reinterpret_cast<char const*>(&len), 4);
-        out += type;
-        out.append(payload);
+        if (int lag = g_testLag; lag > 0 || g_testJitter > 0) {
+            static thread_local std::mt19937 rng{std::random_device{}()};
+            int jitter = g_testJitter;
+            // order is kept: a frame never leaves before the previous one
+            m_lastDue = std::max(m_lastDue, steadyMs() + lag + (jitter ? int(rng() % (jitter + 1)) : 0));
+            std::string frame(reinterpret_cast<char const*>(&len), 4);
+            frame += type;
+            frame.append(payload);
+            it->second.delayed.push_back({m_lastDue, std::move(frame)});
+        } else {
+            out.append(reinterpret_cast<char const*>(&len), 4);
+            out += type;
+            out.append(payload);
+        }
     }
     wake();
+}
+
+void Net::close(int peer) {
+    std::lock_guard lock(m_mutex);
+    auto it = m_peers.find(peer);
+    if (it == m_peers.end()) return;
+    closesocket(static_cast<SOCKET>(it->second.sock));
+    m_peers.erase(it);
 }
 
 void Net::closeAfterFlush(int peer) {
@@ -253,7 +304,19 @@ std::vector<NetEvent> Net::poll() {
     return std::exchange(m_events, {});
 }
 
-void Net::stop() {
+void Net::stop(bool flush) {
+    if (flush && m_thread.joinable() && !m_frozen) {
+        for (int i = 0; i < 50; ++i) {
+            {
+                std::lock_guard lock(m_mutex);
+                bool pending = false;
+                for (auto& [id, p] : m_peers) pending |= !p.out.empty() || !p.delayed.empty();
+                if (!pending) break;
+            }
+            wake();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
     m_stop = true;
     wake();
     if (m_thread.joinable()) m_thread.join();

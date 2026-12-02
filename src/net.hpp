@@ -32,17 +32,26 @@ public:
 
     void send(int peer, char type, std::string_view payload);
     void closeAfterFlush(int peer);
+    void close(int peer); // right now, without flushing (dead connection); no Closed event
     std::vector<NetEvent> poll();
-    void stop();
+    // flush: give what is queued (a goodbye, for instance) up to 500 ms to go out first
+    void stop(bool flush = false);
 
     static std::vector<std::string> localIPv4s();
+
+    // Test mode only: a bad network on purpose. Every frame this side sends waits lag + random(0..jitter) ms.
+    static void setTestConditions(int lagMs, int jitterMs);
+    // Stops reading and writing while keeping the connection open, like a link that died silently.
+    void setTestFrozen(bool frozen) { m_frozen = frozen; wake(); }
 
 private:
     struct Peer {
         uintptr_t sock;
         std::string in, out;
         bool closing = false;
+        std::vector<std::pair<int64_t, std::string>> delayed; // test lag: (send at ms, frame)
     };
+    void releaseDelayed(int64_t now, int64_t& nextDue);
 
     void run();
     void runClientConnect();
@@ -64,6 +73,8 @@ private:
     uint16_t m_port = 0;
     bool m_isClient = false;
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_frozen{false};
+    int64_t m_lastDue = 0;
     std::thread m_thread;
 };
 

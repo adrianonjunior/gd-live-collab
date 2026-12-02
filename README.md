@@ -33,7 +33,13 @@
 | 🖱️ **Named cursors** | See where every friend is working, with a colored name tag. |
 | 👻 **Play together** | Everyone can playtest at the same time; whoever is playing shows up for the others as a ghost icon. |
 | ▶️ **Save and Play in the room** | Play the level as it was when you clicked, then land back in the editor with everything your friends changed meanwhile. |
-| 👥 **Players tab** | Who is online, whether they are editing, testing or playing, and their ping. |
+| 💬 **Room chat** | Talk without leaving the game: messages pop up over the editor and stay in the *Chat* tab. |
+| 🔒 **Object locks** | Whatever a friend has selected gets an outline in their color and can't be grabbed by anyone else, so two people never fight over the same object. |
+| 👥 **Players tab** | Who is online, editing / testing / playing, ping, and **Go** to jump the camera to them. The host can make someone **view-only** or **kick** them. |
+| 📜 **History** | "Ana created 40 objects", "Leo changed the song and speed"... what happened while you were busy. |
+| 🔢 **No group clashes** | "Next free group" gives each player its own numbers, so two friends never pick the same group at once. |
+| 🔌 **Reconnects by itself** | If your connection drops, you get back into the room on your own, and the edits you made meanwhile are kept. |
+| 🏔️ **Huge levels** | Tested with LIMBO (392k objects) and ORBIT (310k): joins in seconds, Save and Play included. |
 | 🏠 **Self-hosted** | One player hosts (the server lives inside the mod); friends join by IP over Radmin VPN or Tailscale. No accounts, no third-party servers. |
 | 🪶 **Light** | ~300 KB (half of it is the icon), no extra dependencies, networking on its own thread so the game never waits on the network. |
 
@@ -85,6 +91,7 @@ flowchart LR
 - **Optimistic and instant.** Your own edits appear immediately; while one is in flight, older remote edits to that object are ignored, so yours wins.
 - **Self-healing.** The host broadcasts a hash of the level every 2 seconds. If a client ever drifts, it silently pulls a fresh snapshot.
 - **No per-tool hooks.** Edits are detected by comparing editor state (pointer diff, selection fingerprints, a round-robin check), so every editor tool, including ones from other mods, just works.
+- **Big levels stream in compressed chunks** and are loaded by GD's own level loader; after Save and Play, identical objects are simply recognized, not rebuilt.
 - **Untrusted input is validated.** Every network message is checked before it touches the game.
 
 ## ❓ FAQ
@@ -105,8 +112,8 @@ The index does not accept mods written mostly with AI, and this one was. Install
 
 - Leaving the editor with *Save and Exit* / *Exit* leaves the room (if you are the host, it closes the room).
 - While in a room, the game keeps running when minimized, on purpose: a paused host would freeze everyone.
-- Two players editing the **same object** at the same moment: the last edit wins.
-- Two players asking for "next free group" at the same instant can get the same group ID.
+- Selections over 1000 objects only lock the first 1000.
+- *BetterEdit* has no version for GD 2.2091 yet, so it could not be tested.
 
 ## 🛠️ Building
 
@@ -121,7 +128,10 @@ Requires Visual Studio with *Desktop development with C++*, the [Geode CLI](http
 
 ```powershell
 ./test/run-tests.ps1   # no game needed: protocol, network and 200 simulated 5-player games (settings and Save and Play included)
-./test/run-ingame.ps1  # with the game (after build -Test): 2 GDs + bots editing, changing settings, testing and using Save and Play; compares both levels at the end
+./test/run-ingame.ps1  # with the game (after build -Test): 2 GDs + bots editing, chatting, using Save and Play; compares both levels at the end
+./test/run-ingame.ps1 -Level limbo.k4                                   # a huge real level
+./test/run-ingame.ps1 -ClientArgs livecollab-lag=150,livecollab-jitter=100  # bad network
+./test/run-ingame.ps1 -ClientArgs livecollab-netfault=freeze -BotSeconds 50  # dead connection + reconnect
 ```
 
 ## 🗂️ Project layout
@@ -131,8 +141,10 @@ Requires Visual Studio with *Desktop development with C++*, the [Geode CLI](http
 | `src/protocol.hpp` | Message format and validation (network data is untrusted) |
 | `src/net.*` | Winsock TCP on its own thread, `TCP_NODELAY`, wakes instantly on every send |
 | `src/sync.hpp` | Host global order, optimistic edits, level settings, hash + auto resync, reload after Save and Play |
-| `src/session.*` | Bridges the GD editor and the engine: detects edits by comparing state |
-| `src/ui.cpp` | Pause-menu and Create-screen buttons, popups, players tab, lifecycle hooks |
+| `src/session.cpp` | Room lifecycle, network messages, reconnect, chat, history, permissions, lock table |
+| `src/session_editor.cpp` | The GD editor as the engine's world: applying edits, rebuilding levels, detecting local edits |
+| `src/session_presence.cpp` | Cursors, ghosts, lock outlines, status line and chat over the editor |
+| `src/ui.cpp` | Buttons, the room window (players / chat / history), hooks |
 | `src/test/test_mode.cpp` | In-game test bots (only with `-Test`) |
 | `test/` | Self-test and in-game test scripts |
 | `dist/` | Installer and readme shipped in the release zip |
