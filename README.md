@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="../../releases/latest"><b>Download</b></a> ·
+  <a href="#-features">Features</a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-faq">FAQ</a> ·
   <a href="CHANGELOG.md">Changelog</a>
@@ -26,23 +27,51 @@
 
 ## ✨ Features
 
-| | |
-|---|---|
-| ⚡ **Real-time editing** | Everything anyone creates, moves, rotates, deletes, edits or undoes shows up for everyone instantly. |
-| 🎛️ **Live level settings** | Game mode, speed, mini, dual, platformer, song, colors, background, ground, guidelines and the rest of *Level Settings*. |
-| 🖱️ **Named cursors** | See where every friend is working, with a colored name tag. |
-| 👻 **Play together** | Everyone can playtest at the same time; whoever is playing shows up for the others as a ghost icon. |
-| ▶️ **Save and Play in the room** | Play the level as it was when you clicked, then land back in the editor with everything your friends changed meanwhile. |
-| 💬 **Room chat** | Talk without leaving the game: messages pop up over the editor and stay in the *Chat* tab. |
-| 🔒 **Object locks** | Whatever a friend has selected gets an outline in their color and can't be grabbed by anyone else, so two people never fight over the same object. |
-| 👥 **Players tab** | Who is online, editing / testing / playing, ping, and **Go** to jump the camera to them. The host can make someone **view-only** or **kick** them. |
-| 📜 **History** | "Ana created 40 objects", "Leo changed the song and speed"... what happened while you were busy. |
-| 🔢 **No group clashes** | "Next free group" gives each player its own numbers, so two friends never pick the same group at once. |
-| 🔌 **Reconnects by itself** | If your connection drops, you get back into the room on your own, and the edits you made meanwhile are kept. |
-| 🏔️ **Huge levels** | Tested with LIMBO (392k objects) and ORBIT (310k): joins in seconds, Save and Play included. |
-| 🏠 **Self-hosted** | One player hosts (the server lives inside the mod); friends join by IP over Radmin VPN or Tailscale. No accounts, no third-party servers. |
-| 🪶 **Light** | ~300 KB (half of it is the icon), no extra dependencies, networking on its own thread so the game never waits on the network. |
+### 🛠️ Editing together
+- Up to **5 players** edit the same level at the same time
+- Everything anyone **creates, moves, rotates, deletes, edits or undoes** shows up for everyone instantly
+- Works with **every editor tool**, including ones from other mods
+- **Ctrl+Z** undoes only your own actions
+- **Level settings sync live**: game mode, speed, mini, dual, platformer, song, colors, background, ground, guidelines and the rest of *Level Settings*
+- 🔒 **Object locks**: what someone has selected gets an outline in their color and nobody else can grab or edit it
+- 🔢 **No group clashes**: "next free group" gives each player different numbers
+- Teleport portals, linked objects, editor layers and triggers stay intact
 
+### 👀 Seeing your friends
+- 🖱️ **Named cursors** in each player's color
+- 👻 **Ghosts**: whoever is playtesting shows up for the others as their icon with their name
+- **Status line** in the editor: players online, syncing, new messages, view-only
+
+### ▶️ Playing
+- Everyone can **playtest at the same time**
+- **Save and Play without leaving the room**: play the level as it was when you clicked, then land back in the editor with everything your friends changed meanwhile
+
+### 🪟 The Collab window (*Pause → Collab*)
+| Tab | What it does |
+|---|---|
+| 👥 **Players** | Who is in the room, editing / testing / playing, ping. **Go** jumps your camera to a player. The host also gets **View** (watch only) and **Kick** |
+| 💬 **Chat** | Room messages; new ones also pop up over the editor |
+| 📜 **History** | Who did what: "Ana created 40 objects", "Leo changed the song and speed", joins and leaves |
+
+Plus the host's IPs to share and a button to close / leave the room.
+
+### 🔌 Connection and safety
+- 🏠 **Self-hosted**: one player hosts (the server lives inside the mod); friends join by IP over **Radmin VPN** or **Tailscale**, with an optional password
+- **Automatic reconnect**: a dropped connection comes back by itself (up to 1 minute) and keeps the edits you made meanwhile
+- If the host's game closes, you keep your copy as **"Collab &lt;host&gt;"**
+- **Self-healing**: if anyone's level ever drifts, it is fixed automatically
+- Every network message is validated; different mod versions are refused with a clear message
+- The game keeps running when minimized while in a room (a paused host would freeze everyone)
+
+### 🏔️ Huge levels
+- Tested with **LIMBO (392k objects)** and **ORBIT (310k)**
+- A friend joins in about **5 seconds** (the level travels compressed, in chunks)
+- After Save and Play, objects already in the editor are recognized instead of rebuilt
+
+### 📥 Easy to get in
+- **Create → Collab** (round button, bottom-left) to join, **Pause → Collab** in the editor to host
+- Rejoining the same room reuses the same level copy
+- One-click install (`Install.bat`), **no compiler needed**, ~300 KB
 ## 📦 Requirements
 
 - **Geometry Dash 2.2091** (Steam, Windows)
