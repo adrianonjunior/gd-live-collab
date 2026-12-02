@@ -3,6 +3,8 @@ LIVE COLLAB - build the same Geometry Dash level with up to 5 friends, live
 
 YOU NEED
   - Geometry Dash 2.2091 (Steam, PC) with Geode 6.1.0  -> https://geode-sdk.org
+    On GD 2.2081 / Geode 5.x the mod shows as "incompatible" and does not load:
+    update GD in Steam to 2.2091 and run the Geode installer again (6.1.0).
   - Everyone on the same VPN: Radmin VPN or Tailscale (free)
   - Everyone on the SAME version of GD and of this mod
 

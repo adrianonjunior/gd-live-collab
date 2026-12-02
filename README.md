@@ -74,8 +74,14 @@ Plus the host's IPs to share and a button to close / leave the room.
 - One-click install (`Install.bat`), **no compiler needed**, ~300 KB
 ## 📦 Requirements
 
-- **Geometry Dash 2.2091** (Steam, Windows)
-- **[Geode](https://geode-sdk.org) 6.1.0**
+- **Geometry Dash 2.2091** (Steam, Windows) — the current Steam version
+- **[Geode](https://geode-sdk.org) 6.1.0** ([release](https://github.com/geode-sdk/geode/releases/tag/v6.1.0), Nov 28 2026)
+
+> [!IMPORTANT]
+> **On GD 2.2081 / Geode 5.x?** Geode will show Live Collab as *incompatible* and not load it (nothing breaks).
+> Update first: in Steam, let Geometry Dash update to 2.2091 (if you pinned an old version, remove the beta/branch or manual downgrade),
+> then run the [Geode installer](https://geode-sdk.org/install) again to get Geode 6.1.0.
+> Check your versions in GD: **Geode button (main menu) → the version shown at the top**, and GD's version at the bottom of the settings.
 - Everyone in the room on the **same mod version**
 - A virtual LAN between players: **[Radmin VPN](https://www.radmin-vpn.com/)** or **[Tailscale](https://tailscale.com/)** (both free)
 
@@ -133,6 +139,9 @@ No. It is a small Microsoft package (~25 MB, one click) that **Geode itself** ne
 
 **Can I use it on Android / macOS / with Hamachi?**
 Windows only for now. Any VPN that puts players on the same virtual network works; Radmin VPN and Tailscale are the tested ones.
+
+**Geode says "incompatible" / the mod doesn't show up.**
+You are on an older GD (e.g. 2.2081) or Geode (5.x). Live Collab needs GD **2.2091** + Geode **6.1.0**: update GD in Steam and reinstall Geode (see [Requirements](#-requirements)). Everyone in the room needs the same versions.
 
 **Why isn't it on the Geode mod index?**
 The index does not accept mods written mostly with AI, and this one was. Install it from the releases instead.
